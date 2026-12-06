@@ -1,6 +1,7 @@
 import { EspressoScene, type QualityTier } from './scene/EspressoScene';
 import { ExtractionVisuals } from './scene/ExtractionVisuals';
 import { PrepVisuals, type GamePhase } from './scene/PrepVisuals';
+import { BaristaStation } from './scene/BaristaStation';
 import { SoundEngine } from './audio/soundEngine';
 import {
   createDefaultPrep,
@@ -31,11 +32,12 @@ const espressoScene = new EspressoScene(canvas);
 const sound = new SoundEngine();
 let extractionVisuals: ExtractionVisuals;
 let prepVisuals: PrepVisuals;
+let baristaStation: BaristaStation;
 
 let phase: GamePhase = 'dose';
 let prep: PrepState = {
   ...createDefaultPrep(),
-  doseGrams: 16.0,
+  doseGrams: 0.0,
   grindSetting: 4.2,
   distribution: 0.18,
   tampPressure: 0.0,
@@ -47,13 +49,16 @@ let pumpHeld = false;
 let shotCompleted = false;
 let tampHeld = false;
 let tampCalibratedClicked = false;
+let scoopHeld = false;
+let scoopBeanTimer = 0;
+let grindHeld = false;
+let grindProgress = 0; // 0 = empty portafilter under grinder, 1 = fully ground!
 let deviceTiltX = 0;
 let deviceTiltY = 0;
 let wdtCursor = { x: 0, y: 0, active: false };
 let wdtPrevAngle: number | null = null;
 let wdtOrbitAccum = 0;
 let lastWdtSoundTime = 0;
-let lastDoseTickWeight = 16.0;
 
 // Listen for mobile device tilt (DeviceOrientationEvent) during tamp
 window.addEventListener('deviceorientation', (e) => {
@@ -98,9 +103,18 @@ function setPhase(next: GamePhase) {
   syncStepDots();
   pumpHeld = false;
   tampHeld = false;
+  scoopHeld = false;
+  grindHeld = false;
+  sound.setGrinding(false);
   wdtCursor.active = false;
 
-  if (next === 'dose' || next === 'grind' || next === 'distribute' || next === 'tamp') {
+  if (next === 'dose') {
+    espressoScene.setCameraPreset('dose');
+    telemetryEl.classList.add('hidden');
+  } else if (next === 'grind') {
+    espressoScene.setCameraPreset('grind');
+    telemetryEl.classList.add('hidden');
+  } else if (next === 'distribute' || next === 'tamp') {
     espressoScene.setCameraPreset('prep');
     telemetryEl.classList.add('hidden');
   } else {
@@ -109,11 +123,12 @@ function setPhase(next: GamePhase) {
 
   switch (next) {
     case 'dose':
-      phasePill.textContent = '1 · DOSE';
+      phasePill.textContent = '1 · WEIGH';
       renderDoseUI();
       break;
     case 'grind':
       phasePill.textContent = '2 · GRIND';
+      grindProgress = 0;
       renderGrindUI();
       break;
     case 'distribute':
@@ -154,80 +169,95 @@ function setPhase(next: GamePhase) {
 function startNewRound() {
   prep = {
     ...createDefaultPrep(),
-    doseGrams: 16.0,
+    doseGrams: 0.0,
     grindSetting: 4.2,
     distribution: 0.18,
     tampPressure: 0.0,
     tampTilt: 0.0,
     tiltAngleRad: Math.PI,
   };
+  grindProgress = 0;
   shot = createInitialShotState(prep);
   shotCompleted = false;
   extractionVisuals.reset();
-  espressoScene.updateScaleDisplay(16.0, 0);
+  espressoScene.updateScaleDisplay(0, 0);
   setPhase('dose');
 }
 
 function renderDoseUI() {
-  const pct = ((prep.doseGrams - 16) / 4) * 100;
+  const inRange = prep.doseGrams >= 16.0 && prep.doseGrams <= 20.0;
   controlsLayer.innerHTML = `
-    <div class="control-card">
+    <div class="control-card compact">
       <div class="control-header">
-        <span class="control-title">Dose Basket</span>
-        <span class="control-readout" id="dose-val">${prep.doseGrams.toFixed(1)}g</span>
+        <span class="control-title">Scoop &amp; Weigh Beans</span>
+        <span class="control-readout" id="dose-val">${prep.doseGrams.toFixed(1)}g <small>/ 18.0g</small></span>
       </div>
-      <div class="control-hint">Drag across the scale to fill grounds (target 18.0g)</div>
-      <div class="dose-track" id="dose-track">
-        <div class="dose-fill" id="dose-fill" style="width:${pct}%"></div>
-        <div class="dose-target-line"></div>
-        <div class="dose-labels">
-          <span>16.0g</span>
-          <span>18.0g</span>
-          <span>20.0g</span>
-        </div>
+      <div class="btn-row">
+        <button id="btn-scoop" class="primary-btn" type="button">Hold to Scoop</button>
+        <button id="btn-remove-bean" class="secondary-btn" type="button">-1 Bean</button>
       </div>
-      <button id="btn-next-grind" class="primary-btn" type="button">Lock Dose</button>
+      <button id="btn-next-grind" class="confirm-btn ${inRange ? '' : 'disabled'}" type="button" ${inRange ? '' : 'disabled'}>
+        ${inRange ? 'Pour Into Grinder →' : 'Scoop 16–20g to Continue'}
+      </button>
     </div>
   `;
 
-  const track = document.getElementById('dose-track') as HTMLDivElement;
-  const fill = document.getElementById('dose-fill') as HTMLDivElement;
-  const valEl = document.getElementById('dose-val') as HTMLSpanElement;
+  const btnScoop = document.getElementById('btn-scoop') as HTMLButtonElement;
+  const btnRemove = document.getElementById('btn-remove-bean') as HTMLButtonElement;
+  const btnNext = document.getElementById('btn-next-grind') as HTMLButtonElement;
 
-  const updateFromPointer = (clientX: number) => {
-    const rect = track.getBoundingClientRect();
-    const frac = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-    const grams = Math.round((16 + frac * 4) * 10) / 10;
-    prep.doseGrams = grams;
-    fill.style.width = `${frac * 100}%`;
-    valEl.textContent = `${grams.toFixed(1)}g`;
-    espressoScene.updateScaleDisplay(grams, 0);
-    if (Math.abs(grams - lastDoseTickWeight) >= 0.2) {
-      lastDoseTickWeight = grams;
-      sound.playDoseTick();
-    }
+  const stopScoop = () => {
+    scoopHeld = false;
+    btnScoop.classList.remove('pulling');
+    btnScoop.textContent = 'Hold to Scoop';
   };
 
-  let dragging = false;
-  track.addEventListener('pointerdown', (e) => {
+  btnScoop.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
     sound.unlock();
-    dragging = true;
-    track.setPointerCapture(e.pointerId);
-    updateFromPointer(e.clientX);
+    scoopHeld = true;
+    scoopBeanTimer = 0;
+    btnScoop.setPointerCapture(e.pointerId);
+    btnScoop.classList.add('pulling');
+    btnScoop.textContent = 'Scooping Beans…';
   });
-  track.addEventListener('pointermove', (e) => {
-    if (!dragging) return;
-    updateFromPointer(e.clientX);
-  });
-  track.addEventListener('pointerup', () => {
-    dragging = false;
+  btnScoop.addEventListener('pointerup', stopScoop);
+  btnScoop.addEventListener('pointercancel', stopScoop);
+
+  btnRemove.addEventListener('click', () => {
+    sound.unlock();
+    if (prep.doseGrams >= 0.2) {
+      prep.doseGrams = Math.max(0, Math.round((prep.doseGrams - 0.2) * 10) / 10);
+      sound.playBeanClink();
+      syncDoseUI();
+    }
   });
 
-  document.getElementById('btn-next-grind')?.addEventListener('click', () => {
+  btnNext.addEventListener('click', () => {
+    if (prep.doseGrams < 16.0 || prep.doseGrams > 20.0) return;
     sound.unlock();
     sound.playDialClick();
     setPhase('grind');
   });
+}
+
+function syncDoseUI() {
+  const valEl = document.getElementById('dose-val');
+  const btnNext = document.getElementById('btn-next-grind') as HTMLButtonElement | null;
+  if (valEl) {
+    valEl.innerHTML = `${prep.doseGrams.toFixed(1)}g <small>/ 18.0g</small>`;
+    valEl.classList.toggle('sweet', Math.abs(prep.doseGrams - 18.0) <= 0.25);
+  }
+  if (btnNext) {
+    const inRange = prep.doseGrams >= 16.0 && prep.doseGrams <= 20.0;
+    btnNext.disabled = !inRange;
+    btnNext.classList.toggle('disabled', !inRange);
+    btnNext.textContent = inRange
+      ? 'Pour Into Grinder →'
+      : prep.doseGrams > 20.0
+        ? 'Over 20g — Remove Beans'
+        : 'Scoop 16–20g to Continue';
+  }
 }
 
 function renderGrindUI() {
@@ -239,73 +269,62 @@ function renderGrindUI() {
     return 'Coarse / Gusher';
   };
 
-  const angleDeg = ((prep.grindSetting - 1) / 8) * 270 - 135;
-
   controlsLayer.innerHTML = `
-    <div class="control-card">
+    <div class="control-card compact">
       <div class="control-header">
-        <span class="control-title">Grind Setting</span>
+        <span class="control-title">Dial Collar &amp; Grind</span>
         <span class="control-readout" id="grind-val">${prep.grindSetting.toFixed(1)} · ${describeGrind(prep.grindSetting)}</span>
       </div>
-      <div class="control-hint">Finer slows flow & builds pressure · Coarser runs fast</div>
-      <div class="grind-dial-wrap">
-        <div class="grind-dial" id="grind-dial">
-          <div class="grind-dial-notch" id="grind-notch" style="transform:rotate(${angleDeg}deg)"></div>
-        </div>
-        <div class="grind-scale-meta">
-          <input id="grind-range" class="grind-range-input" type="range" min="1.0" max="9.0" step="0.1" value="${prep.grindSetting.toFixed(1)}" />
-          <div class="grind-endpoints"><span>1.0 Fine</span><span>5.0</span><span>9.0 Coarse</span></div>
-        </div>
+      <div class="grind-collar-strip">
+        <input id="grind-range" class="grind-range-input" type="range" min="1.0" max="9.0" step="0.1" value="${prep.grindSetting.toFixed(1)}" />
+        <div class="grind-endpoints"><span>1.0 Fine</span><span>5.0</span><span>9.0 Coarse</span></div>
       </div>
-      <button id="btn-next-wdt" class="primary-btn" type="button">Set Grind</button>
+      <div class="grind-prog-bar"><div class="grind-prog-fill" id="grind-prog-fill" style="width:${Math.round(grindProgress * 100)}%"></div></div>
+      <button id="btn-grind" class="primary-btn" type="button">Hold to Grind (${prep.doseGrams.toFixed(1)}g)</button>
     </div>
   `;
 
   const range = document.getElementById('grind-range') as HTMLInputElement;
   const valEl = document.getElementById('grind-val') as HTMLSpanElement;
-  const notch = document.getElementById('grind-notch') as HTMLDivElement;
-  const dial = document.getElementById('grind-dial') as HTMLDivElement;
+  const btnGrind = document.getElementById('btn-grind') as HTMLButtonElement;
 
   let lastClickStep = Math.round(prep.grindSetting * 5);
 
-  const applyGrind = (v: number) => {
-    const clamped = Math.round(Math.max(1.0, Math.min(9.0, v)) * 10) / 10;
+  range.addEventListener('input', () => {
+    sound.unlock();
+    const clamped = Math.round(Math.max(1.0, Math.min(9.0, parseFloat(range.value))) * 10) / 10;
     prep.grindSetting = clamped;
-    range.value = clamped.toFixed(1);
     valEl.textContent = `${clamped.toFixed(1)} · ${describeGrind(clamped)}`;
-    const deg = ((clamped - 1) / 8) * 270 - 135;
-    notch.style.transform = `rotate(${deg}deg)`;
     const step = Math.round(clamped * 5);
     if (step !== lastClickStep) {
       lastClickStep = step;
       sound.playDialClick();
     }
+  });
+
+  const stopGrind = () => {
+    if (!grindHeld) return;
+    grindHeld = false;
+    sound.setGrinding(false);
+    btnGrind.classList.remove('pulling');
+    if (grindProgress >= 0.99) {
+      setPhase('distribute');
+    } else {
+      btnGrind.textContent = `Hold to Finish Grind (${Math.round(grindProgress * 100)}%)`;
+    }
   };
 
-  range.addEventListener('input', () => {
+  btnGrind.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
     sound.unlock();
-    applyGrind(parseFloat(range.value));
+    grindHeld = true;
+    sound.setGrinding(true);
+    btnGrind.setPointerCapture(e.pointerId);
+    btnGrind.classList.add('pulling');
+    btnGrind.textContent = 'Grinding Into Basket…';
   });
-
-  // Also allow dragging horizontally/vertically on the rotary dial itself
-  let dialDragStartX = 0;
-  let dialStartVal = prep.grindSetting;
-  dial.addEventListener('pointerdown', (e) => {
-    sound.unlock();
-    dialDragStartX = e.clientX;
-    dialStartVal = prep.grindSetting;
-    dial.setPointerCapture(e.pointerId);
-  });
-  dial.addEventListener('pointermove', (e) => {
-    if (!dial.hasPointerCapture(e.pointerId)) return;
-    applyGrind(dialStartVal + (e.clientX - dialDragStartX) * 0.04);
-  });
-
-  document.getElementById('btn-next-wdt')?.addEventListener('click', () => {
-    sound.unlock();
-    sound.playDialClick();
-    setPhase('distribute');
-  });
+  btnGrind.addEventListener('pointerup', stopGrind);
+  btnGrind.addEventListener('pointercancel', stopGrind);
 }
 
 function renderDistributeUI() {
@@ -472,12 +491,11 @@ function renderTampUI() {
 
 function renderPullUI() {
   controlsLayer.innerHTML = `
-    <div class="control-card">
+    <div class="control-card compact pull-dock">
       <div class="control-header">
         <span class="control-title">Pull Shot</span>
         <span class="control-readout">Target ${(prep.doseGrams * 2).toFixed(0)}g</span>
       </div>
-      <div class="control-hint">Hold to run pump · Release to stop & grade</div>
       <button id="btn-pull" class="primary-btn" type="button">Hold to Pull</button>
     </div>
   `;
@@ -546,6 +564,32 @@ function updateTampFrame(dt: number) {
   }
 }
 
+function updateDoseAndGrindFrame(dt: number) {
+  if (phase === 'dose' && scoopHeld) {
+    if (prep.doseGrams < 21.5) {
+      // Smooth pouring rate: ~4.8 g/s so player can nail 18.0 g in ~3.7s
+      prep.doseGrams = Math.min(21.5, Math.round((prep.doseGrams + dt * 4.8) * 10) / 10);
+      syncDoseUI();
+      scoopBeanTimer -= dt;
+      if (scoopBeanTimer <= 0) {
+        scoopBeanTimer = 0.085;
+        baristaStation.triggerBeanDrop(3);
+        sound.playBeanClink();
+      }
+    }
+  }
+  if (phase === 'grind' && grindHeld) {
+    grindProgress = Math.min(1, grindProgress + dt * 0.42);
+    const fill = document.getElementById('grind-prog-fill');
+    if (fill) fill.style.width = `${Math.round(grindProgress * 100)}%`;
+    if (grindProgress >= 1) {
+      grindHeld = false;
+      sound.setGrinding(false);
+      setPhase('distribute');
+    }
+  }
+}
+
 async function boot() {
   try {
     await espressoScene.init((pct, label) => {
@@ -555,14 +599,19 @@ async function boot() {
 
     extractionVisuals = new ExtractionVisuals(espressoScene.scene);
     prepVisuals = new PrepVisuals(espressoScene.portafilterGroup);
+    baristaStation = new BaristaStation(espressoScene.scene);
     espressoScene.ensureAnisotropyTangents();
 
     setPhase('dose');
-    espressoScene.updateScaleDisplay(prep.doseGrams, 0);
+    espressoScene.snapCameraToPreset('dose');
+    prepVisuals.snapToPhase('dose');
+    espressoScene.updateScaleDisplay(0, 0);
 
     espressoScene.onFrame((dt, elapsed) => {
+      updateDoseAndGrindFrame(dt);
       updateTampFrame(dt);
-      prepVisuals.update(phase, prep, wdtCursor, tampHeld, dt);
+      baristaStation.update(phase, prep, scoopHeld, grindHeld, grindProgress, dt, elapsed);
+      prepVisuals.update(phase, prep, grindProgress, wdtCursor, tampHeld, dt);
 
       if (phase === 'pull' || phase === 'result') {
         stepExtraction(shot, prep, pumpHeld, dt);
@@ -579,42 +628,53 @@ async function boot() {
       debugSetState(state: string) {
         resultOverlay.classList.add('hidden');
         if (state === 'dose') {
-          prep = { ...createDefaultPrep(), doseGrams: 18.0, distribution: 0.22, tampPressure: 0 };
-          prepVisuals.snapLockin(false);
+          prep = { ...createDefaultPrep(), doseGrams: 14.2, distribution: 0.18, tampPressure: 0 };
+          grindProgress = 0;
           setPhase('dose');
-          espressoScene.camera.position.set(-0.082, 0.268, 0.242);
-          prepVisuals.update('dose', prep, wdtCursor, false, 0.016);
+          scoopHeld = true;
+          baristaStation.triggerBeanDrop(8);
+          espressoScene.snapCameraToPreset('dose');
+          prepVisuals.snapToPhase('dose');
+          baristaStation.update('dose', prep, true, false, 0, 0.15, 2.0);
+          prepVisuals.update('dose', prep, 0, wdtCursor, false, 0.016);
         } else if (state === 'grind') {
-          prep = { ...createDefaultPrep(), doseGrams: 18.0, grindSetting: 3.5, distribution: 0.22 };
-          prepVisuals.snapLockin(false);
+          prep = { ...createDefaultPrep(), doseGrams: 18.0, grindSetting: 3.5, distribution: 0.18 };
           setPhase('grind');
-          espressoScene.camera.position.set(-0.082, 0.268, 0.242);
-          prepVisuals.update('grind', prep, wdtCursor, false, 0.016);
+          grindProgress = 0.55;
+          grindHeld = true;
+          espressoScene.snapCameraToPreset('grind');
+          prepVisuals.snapToPhase('grind');
+          baristaStation.update('grind', prep, false, true, 0.55, 0.016, 3.0);
+          prepVisuals.update('grind', prep, 0.55, wdtCursor, false, 0.016);
         } else if (state === 'distribute') {
-          prep = { ...createDefaultPrep(), doseGrams: 18.0, grindSetting: 3.5, distribution: 0.65 };
+          prep = { ...createDefaultPrep(), doseGrams: 18.0, grindSetting: 3.5, distribution: 0.32 };
+          grindProgress = 1;
           wdtCursor = { x: 0.35, y: 0.2, active: true };
-          prepVisuals.snapLockin(false);
           setPhase('distribute');
-          espressoScene.camera.position.set(-0.082, 0.268, 0.242);
-          prepVisuals.update('distribute', prep, wdtCursor, false, 0.016);
+          espressoScene.snapCameraToPreset('prep');
+          prepVisuals.snapToPhase('distribute');
+          prepVisuals.update('distribute', prep, 1, wdtCursor, false, 0.016);
         } else if (state === 'tamp') {
           prep = { ...createDefaultPrep(), doseGrams: 18.0, grindSetting: 3.5, distribution: 0.92 };
-          prepVisuals.snapLockin(false);
+          grindProgress = 1;
           setPhase('tamp');
           prep.tampPressure = 0.74;
           prep.tampTilt = 0.06;
-          espressoScene.camera.position.set(-0.082, 0.268, 0.242);
+          espressoScene.snapCameraToPreset('prep');
+          prepVisuals.snapToPhase('tamp');
           tampHeld = true;
           updateTampFrame(0.016);
-          prepVisuals.update('tamp', prep, wdtCursor, true, 0.016);
+          prepVisuals.update('tamp', prep, 1, wdtCursor, true, 0.016);
         } else if (state === 'pull-good' || state === 'pull-mid') {
           prep = createDefaultPrep();
-          prepVisuals.snapLockin(true);
+          grindProgress = 1;
           setPhase('pull');
+          espressoScene.snapCameraToPreset('pull');
+          prepVisuals.snapToPhase('pull');
           shot = createInitialShotState(prep);
           for (let i = 0; i < 420; i++) stepExtraction(shot, prep, true, 0.05); // 21s
           pumpHeld = true;
-          prepVisuals.update('pull', prep, wdtCursor, false, 0.016);
+          prepVisuals.update('pull', prep, 1, wdtCursor, false, 0.016);
           extractionVisuals.update(shot, 0.016, 21.0, espressoScene.basketWetnessUniform);
           updateTelemetryUI();
         } else if (state === 'pull-channeling') {
@@ -625,17 +685,21 @@ async function boot() {
             tampTilt: 0.85,
             tiltAngleRad: Math.PI, // 9 o'clock
           };
-          prepVisuals.snapLockin(true);
+          grindProgress = 1;
           setPhase('pull');
+          espressoScene.snapCameraToPreset('pull');
+          prepVisuals.snapToPhase('pull');
           shot = createInitialShotState(prep);
           for (let i = 0; i < 280; i++) stepExtraction(shot, prep, true, 0.05); // 14s
           pumpHeld = true;
-          prepVisuals.update('pull', prep, wdtCursor, false, 0.016);
+          prepVisuals.update('pull', prep, 1, wdtCursor, false, 0.016);
           extractionVisuals.update(shot, 0.016, 14.0, espressoScene.basketWetnessUniform);
           updateTelemetryUI();
         } else if (state === 'result-good') {
           prep = createDefaultPrep();
-          prepVisuals.snapLockin(true);
+          grindProgress = 1;
+          espressoScene.snapCameraToPreset('pull');
+          prepVisuals.snapToPhase('pull');
           shot = createInitialShotState(prep);
           for (let i = 0; i < 550; i++) stepExtraction(shot, prep, true, 0.05); // 27.5s -> ~36g
           pumpHeld = false;
@@ -649,7 +713,9 @@ async function boot() {
             tampTilt: 0.82,
             tiltAngleRad: Math.PI, // 9 o'clock
           };
-          prepVisuals.snapLockin(true);
+          grindProgress = 1;
+          espressoScene.snapCameraToPreset('pull');
+          prepVisuals.snapToPhase('pull');
           shot = createInitialShotState(prep);
           for (let i = 0; i < 340; i++) stepExtraction(shot, prep, true, 0.05); // 17s fast channeled
           pumpHeld = false;

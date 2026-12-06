@@ -198,27 +198,102 @@ export function createContactShadowMaterial(): MeshStandardNodeMaterial {
 }
 
 /**
- * Roasted coffee grounds material with granular micro-texture (used in dose/WDT/tamp).
+ * Roasted coffee grounds material with deep espresso-roast granular micro-texture.
  */
 export function createCoffeeGroundsMaterial() {
   const grindCoarseness = uniform(0.45); // 0 = ultra-fine, 1 = coarse
   const tampCompression = uniform(0.0); // 0 = fluffy mound, 1 = smooth compacted puck
   const mat = new MeshStandardNodeMaterial();
 
-  const scale = mix(float(110.0), float(42.0), grindCoarseness);
+  const scale = mix(float(145.0), float(52.0), grindCoarseness);
   const g1 = noise2D(uv().mul(scale));
-  const g2 = noise2D(uv().mul(scale.mul(2.1)).add(vec2(13.7, 7.3)));
-  const grain = g1.mul(0.6).add(g2.mul(0.4));
+  const g2 = noise2D(uv().mul(scale.mul(2.4)).add(vec2(13.7, 7.3)));
+  const g3 = noise2D(uv().mul(scale.mul(5.1)).add(vec2(4.1, 19.2)));
+  const grain = g1.mul(0.5).add(g2.mul(0.32)).add(g3.mul(0.18));
 
-  const darkRoast = vec3(0.032, 0.015, 0.007);
-  const mediumRoast = vec3(0.088, 0.045, 0.02);
-  const col = mix(darkRoast, mediumRoast, grain);
+  // Deep espresso roast (linear RGB — stays rich dark brown under WebGPU HDRI)
+  const crevice = vec3(0.008, 0.0032, 0.0012);
+  const darkRoast = vec3(0.022, 0.0095, 0.0038);
+  const roastedFleck = vec3(0.056, 0.026, 0.0105);
 
-  mat.colorNode = col.mul(mix(float(1.0), float(0.82), tampCompression));
-  mat.roughnessNode = mix(float(0.88).add(grain.mul(0.1)), float(0.62), tampCompression);
-  mat.metalnessNode = float(0.02);
+  const midCol = mix(crevice, darkRoast, smoothstep(0.18, 0.58, grain));
+  const col = mix(midCol, roastedFleck, smoothstep(0.66, 0.94, grain));
+
+  mat.colorNode = col.mul(mix(float(1.0), float(0.78), tampCompression));
+  mat.roughnessNode = mix(float(0.92).add(grain.mul(0.07)), float(0.64), tampCompression);
+  mat.metalnessNode = float(0.01);
 
   return { material: mat, grindCoarseness, tampCompression };
+}
+
+/**
+ * Glossy dark-roast whole coffee bean material (satin coffee-oil sheen).
+ */
+export function createRoastedBeanMaterial(): MeshPhysicalNodeMaterial {
+  const mat = new MeshPhysicalNodeMaterial();
+  const micro = noise2D(uv().mul(34.0));
+  const deepBean = vec3(0.022, 0.0085, 0.003);
+  const warmBean = vec3(0.058, 0.024, 0.0085);
+  mat.colorNode = mix(deepBean, warmBean, micro);
+  mat.metalnessNode = float(0.02);
+  mat.roughnessNode = float(0.36).add(micro.mul(0.16));
+  mat.clearcoat = 0.35;
+  mat.clearcoatRoughness = 0.28;
+  return mat;
+}
+
+/**
+ * Powder-coated matte black aluminum for Fellow-style canister & single-dose grinder.
+ */
+export function createMatteBlackBodyMaterial(): MeshStandardNodeMaterial {
+  const mat = new MeshStandardNodeMaterial();
+  const stipple = noise2D(uv().mul(220.0));
+  mat.colorNode = vec3(0.024, 0.024, 0.027).add(stipple.mul(0.008));
+  mat.metalnessNode = float(0.22);
+  mat.roughnessNode = float(0.68).add(stipple.mul(0.1));
+  return mat;
+}
+
+/**
+ * Smoked tinted glass for the airtight coffee bean vacuum canister.
+ */
+export function createSmokedGlassMaterial(): MeshPhysicalNodeMaterial {
+  const mat = new MeshPhysicalNodeMaterial();
+  mat.color = new THREE.Color(0x52463c);
+  mat.transparent = true;
+  mat.opacity = 0.36;
+  mat.roughness = 0.08;
+  mat.metalness = 0.05;
+  mat.clearcoat = 0.9;
+  mat.clearcoatRoughness = 0.05;
+  mat.depthWrite = false;
+  return mat;
+}
+
+/**
+ * Warm matte stoneware ceramic for the single-dose weighing cup.
+ */
+export function createMatteCeramicMaterial(): MeshPhysicalNodeMaterial {
+  const mat = new MeshPhysicalNodeMaterial();
+  const speckle = noise2D(uv().mul(160.0));
+  mat.colorNode = mix(vec3(0.13, 0.12, 0.115), vec3(0.18, 0.165, 0.155), speckle);
+  mat.metalnessNode = float(0.02);
+  mat.roughnessNode = float(0.46).add(speckle.mul(0.1));
+  mat.clearcoat = 0.2;
+  mat.clearcoatRoughness = 0.35;
+  return mat;
+}
+
+/**
+ * Dark matte charcoal silicone tamping mat.
+ */
+export function createSiliconeMatMaterial(): MeshStandardNodeMaterial {
+  const mat = new MeshStandardNodeMaterial();
+  const micro = noise2D(uv().mul(180.0));
+  mat.colorNode = vec3(0.018, 0.018, 0.02).add(micro.mul(0.006));
+  mat.metalnessNode = float(0.0);
+  mat.roughnessNode = float(0.92);
+  return mat;
 }
 
 /**

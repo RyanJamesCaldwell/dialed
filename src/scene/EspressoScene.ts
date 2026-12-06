@@ -10,11 +10,13 @@ import {
   createContactShadowMaterial,
   createEspressoGlassMaterial,
   createPerforatedBasketMaterial,
+  createSiliconeMatMaterial,
   createWalnutMaterial,
   createWarmWoodCounterMaterial,
 } from './materials';
 
 export type QualityTier = 'high' | 'low';
+export type CameraPresetName = 'dose' | 'grind' | 'prep' | 'pull';
 
 export interface CameraPreset {
   position: THREE.Vector3;
@@ -22,19 +24,31 @@ export interface CameraPreset {
   fov: number;
 }
 
-export const CAMERA_PRESETS: Record<'pull' | 'prep', CameraPreset> = {
-  // Tight side three-quarter hero shot: camera y=0.104 is BELOW basket (0.118) and ABOVE cup rim (0.073)
-  // so the player sees both the perforated naked basket underside AND the crema surface inside the cup.
-  pull: {
-    position: new THREE.Vector3(-0.158, 0.104, 0.332),
-    target: new THREE.Vector3(0.012, 0.064, 0.0),
-    fov: 35,
+export const CAMERA_PRESETS: Record<CameraPresetName, CameraPreset> = {
+  // Left bar station: full airtight bean canister, animated scoop, and dosing cup + full prep scale LED above UI
+  dose: {
+    position: new THREE.Vector3(-0.27, 0.195, 0.56),
+    target: new THREE.Vector3(-0.27, 0.022, 0.035),
+    fov: 38,
   },
-  // Elevated view into the open portafilter basket for Dose / WDT / Tamp
+  // Center-left station: single-dose grinder collar + chute + empty/filling portafilter on fork
+  grind: {
+    position: new THREE.Vector3(-0.255, 0.165, 0.315),
+    target: new THREE.Vector3(-0.15, 0.068, 0.018),
+    fov: 36,
+  },
+  // Tight overhead three-quarter onto open portafilter resting on silicone tamping mat (WDT & Tamp)
   prep: {
-    position: new THREE.Vector3(-0.082, 0.268, 0.242),
-    target: new THREE.Vector3(0.0, 0.088, 0.062),
-    fov: 35,
+    position: new THREE.Vector3(-0.072, 0.215, 0.295),
+    target: new THREE.Vector3(0.0, -0.008, 0.125),
+    fov: 34,
+  },
+  // Tight side three-quarter hero shot: camera y=0.079 sits below the protruding naked basket (0.118)
+  // to reveal the perforated underside AND above the glass rim (0.073) to show crema, with scale LED above bottom UI
+  pull: {
+    position: new THREE.Vector3(-0.158, 0.079, 0.368),
+    target: new THREE.Vector3(0.012, 0.048, 0.0),
+    fov: 36,
   },
 };
 
@@ -62,8 +76,8 @@ export class EspressoScene {
 
   basketWetnessUniform!: { value: number };
 
-  private cameraPreset: 'pull' | 'prep' = 'pull';
-  private currentTarget = CAMERA_PRESETS.pull.target.clone();
+  private cameraPreset: CameraPresetName = 'dose';
+  private currentTarget = CAMERA_PRESETS.dose.target.clone();
   private dollyEnabled = true;
   private elapsed = 0;
   private lastTime = 0;
@@ -107,7 +121,7 @@ export class EspressoScene {
       powerPreference: 'high-performance',
     });
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.06;
+    this.renderer.toneMappingExposure = 0.84;
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 
@@ -139,10 +153,10 @@ export class EspressoScene {
       const hdr = await loader.loadAsync('./assets/comfy_cafe_1k.hdr');
       hdr.mapping = THREE.EquirectangularReflectionMapping;
       this.scene.environment = hdr;
-      this.scene.environmentIntensity = 0.88;
+      this.scene.environmentIntensity = 0.52;
       this.scene.background = hdr;
-      this.scene.backgroundBlurriness = 0.58;
-      this.scene.backgroundIntensity = 0.22;
+      this.scene.backgroundBlurriness = 0.65;
+      this.scene.backgroundIntensity = 0.16;
       this.scene.environmentRotation = new THREE.Euler(0, 1.85, 0);
       this.scene.backgroundRotation = new THREE.Euler(0, 1.85, 0);
     } catch (err) {
@@ -151,32 +165,32 @@ export class EspressoScene {
   }
 
   private setupLights(): void {
-    // Soft warm café key light from upper front-left
-    const keyLight = new THREE.DirectionalLight(0xffdfb8, 2.35);
-    keyLight.position.set(-0.26, 0.36, 0.24);
+    // Soft warm café key light from upper front-left covering the entire barista bench
+    const keyLight = new THREE.DirectionalLight(0xffe1bd, 2.05);
+    keyLight.position.set(-0.42, 0.44, 0.32);
     keyLight.castShadow = true;
     keyLight.shadow.mapSize.set(1024, 1024);
     keyLight.shadow.camera.near = 0.05;
-    keyLight.shadow.camera.far = 1.2;
-    const d = 0.18;
+    keyLight.shadow.camera.far = 1.6;
+    const d = 0.42;
     keyLight.shadow.camera.left = -d;
     keyLight.shadow.camera.right = d;
     keyLight.shadow.camera.top = d;
     keyLight.shadow.camera.bottom = -d;
-    keyLight.shadow.bias = -0.0004;
-    keyLight.shadow.radius = 3.5;
+    keyLight.shadow.bias = -0.0005;
+    keyLight.shadow.radius = 3.0;
     this.scene.add(keyLight);
 
     // Warm barista under-group LED illuminating the naked basket, stream, and crema
-    const groupSpot = new THREE.SpotLight(0xffc985, 0.95, 0.42, Math.PI * 0.36, 0.72, 1.4);
+    const groupSpot = new THREE.SpotLight(0xffc985, 0.72, 0.42, Math.PI * 0.36, 0.72, 1.4);
     groupSpot.position.set(0.0, 0.175, -0.045);
     groupSpot.target.position.set(0.0, 0.05, 0.0);
     this.scene.add(groupSpot);
     this.scene.add(groupSpot.target);
 
     // Warm copper/amber rim light from right-back to carve metallic silhouettes
-    const rimLight = new THREE.DirectionalLight(0xffcf9a, 0.8);
-    rimLight.position.set(0.28, 0.16, -0.2);
+    const rimLight = new THREE.DirectionalLight(0xffcf9a, 0.65);
+    rimLight.position.set(0.28, 0.18, -0.22);
     this.scene.add(rimLight);
   }
 
@@ -186,12 +200,24 @@ export class EspressoScene {
     const chrome = createChromeMaterial();
     const darkMetal = createAnodizedBlackMaterial();
     const wood = createWarmWoodCounterMaterial();
+    const silicone = createSiliconeMatMaterial();
 
-    // Wooden café bar counter below drip tray
-    const counter = new THREE.Mesh(new THREE.BoxGeometry(0.95, 0.04, 0.65), wood);
-    counter.position.set(0, -0.045, 0.06);
+    // Wide walnut café bar counter spanning canister, grinder, tamping mat, and espresso machine
+    const counter = new THREE.Mesh(new THREE.BoxGeometry(1.45, 0.04, 0.72), wood);
+    counter.position.set(-0.18, -0.045, 0.08);
     counter.receiveShadow = true;
     this.scene.add(counter);
+
+    // Matte charcoal silicone barista tamping mat in front of the drip tray
+    const tampMat = new THREE.Mesh(new THREE.BoxGeometry(0.165, 0.005, 0.12), silicone);
+    tampMat.position.set(0.0, -0.0225, 0.142);
+    tampMat.receiveShadow = true;
+    this.scene.add(tampMat);
+
+    // Raised lip around tamping mat
+    const matRim = new THREE.Mesh(new THREE.BoxGeometry(0.169, 0.003, 0.005), silicone);
+    matRim.position.set(0.0, -0.0195, 0.201);
+    this.scene.add(matRim);
 
     // Espresso machine dark brushed stainless splashback behind group head (high contrast for glass & amber stream)
     const splashback = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.34, 0.08), darkBrushed);
@@ -313,17 +339,17 @@ export class EspressoScene {
 
     this.portafilterGroup.position.set(0, 0, 0);
 
-    // Bottomless portafilter machined stainless head ring (open bottom!)
+    // Bottomless portafilter machined stainless head ring (cutaway open bottom so naked basket protrudes clearly!)
     const bY = EspressoScene.BASKET_BOTTOM_Y;
     const ringPts = [
-      new THREE.Vector2(0.0295, bY + 0.002), // bottom inner bevel
-      new THREE.Vector2(0.0365, bY + 0.002), // bottom outer rim
-      new THREE.Vector2(0.0385, bY + 0.005),
-      new THREE.Vector2(0.0385, bY + 0.019), // outer wall
-      new THREE.Vector2(0.0365, bY + 0.021), // top lip
-      new THREE.Vector2(0.0315, bY + 0.021), // basket seat
-      new THREE.Vector2(0.0305, bY + 0.007),
-      new THREE.Vector2(0.0295, bY + 0.002),
+      new THREE.Vector2(0.0295, bY + 0.006), // cutaway bottom bevel — leaves 6mm of naked basket exposed below!
+      new THREE.Vector2(0.0365, bY + 0.006),
+      new THREE.Vector2(0.0385, bY + 0.0085),
+      new THREE.Vector2(0.0385, bY + 0.020), // outer wall
+      new THREE.Vector2(0.0365, bY + 0.022), // top lip
+      new THREE.Vector2(0.0315, bY + 0.022), // basket seat
+      new THREE.Vector2(0.0305, bY + 0.009),
+      new THREE.Vector2(0.0295, bY + 0.006),
     ];
     const headRing = new THREE.Mesh(new THREE.LatheGeometry(ringPts, 64), chrome);
     headRing.castShadow = true;
@@ -507,8 +533,18 @@ export class EspressoScene {
     this.rebuildPostProcessing();
   }
 
-  setCameraPreset(preset: 'pull' | 'prep'): void {
+  setCameraPreset(preset: CameraPresetName): void {
     this.cameraPreset = preset;
+  }
+
+  snapCameraToPreset(preset: CameraPresetName): void {
+    this.cameraPreset = preset;
+    const p = CAMERA_PRESETS[preset];
+    this.camera.position.copy(p.position);
+    this.currentTarget.copy(p.target);
+    this.camera.fov = p.fov;
+    this.camera.updateProjectionMatrix();
+    this.camera.lookAt(this.currentTarget);
   }
 
   setDollyEnabled(enabled: boolean): void {
@@ -529,8 +565,8 @@ export class EspressoScene {
       const pp = new PostProcessing(this.renderer);
       const scenePass = pass(this.scene, this.camera);
       const sceneColor = scenePass.getTextureNode('output');
-      // Subtle specular bloom for chrome highlights & glistening espresso
-      const bloomNode = bloom(sceneColor, 0.18, 0.35, 0.92);
+      // Subtle specular bloom ONLY on true specular pinpoints (never blows out rims or crema)
+      const bloomNode = bloom(sceneColor, 0.08, 0.28, 1.35);
       pp.outputNode = sceneColor.add(bloomNode.mul(float(1.0)));
       this.postProcessing = pp;
     } catch (err) {

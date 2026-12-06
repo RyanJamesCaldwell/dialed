@@ -155,9 +155,9 @@ function createCremaMaterial() {
     .mul(uImpactIntensity)
     .mul(0.18);
 
-  const darkTiger = vec3(0.085, 0.028, 0.007);
-  const richHazelnut = vec3(0.32, 0.145, 0.038);
-  const goldenCream = vec3(0.56, 0.31, 0.105);
+  const darkTiger = vec3(0.055, 0.018, 0.004);
+  const richHazelnut = vec3(0.24, 0.105, 0.026);
+  const goldenCream = vec3(0.44, 0.23, 0.072);
   const paleBlond = vec3(0.68, 0.50, 0.28);
 
   const band = clamp(marble1.mul(0.68).add(marble2.mul(0.32)).add(ripple), 0.0, 1.0);

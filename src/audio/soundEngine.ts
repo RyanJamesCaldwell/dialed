@@ -331,11 +331,76 @@ export class SoundEngine {
     }
   }
 
+  private grinderOsc: OscillatorNode | null = null;
+  private grinderNoise: AudioBufferSourceNode | null = null;
+  private grinderGain: GainNode | null = null;
+
+  /** Crisp dry roasted coffee bean clinking into the ceramic dosing cup */
+  playBeanClink(): void {
+    this.unlock();
+    if (!this.ctx || !this.masterGain || this.muted) return;
+    const now = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    const g = this.ctx.createGain();
+    const freq = 1450 + Math.random() * 950;
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(freq, now);
+    osc.frequency.exponentialRampToValueAtTime(freq * 0.55, now + 0.024);
+    g.gain.setValueAtTime(0.085, now);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.028);
+    osc.connect(g);
+    g.connect(this.masterGain);
+    osc.start(now);
+    osc.stop(now + 0.032);
+  }
+
+  /** Continuous motorized burr grinder hum + bean crunch while grinding */
+  setGrinding(active: boolean): void {
+    if (active) this.unlock();
+    if (!this.ctx || !this.masterGain) return;
+    const now = this.ctx.currentTime;
+    if (!this.grinderGain && active && this.noiseBuffer) {
+      this.grinderGain = this.ctx.createGain();
+      this.grinderGain.gain.setValueAtTime(0, now);
+      this.grinderGain.connect(this.masterGain);
+
+      // Electric motor burr hum
+      this.grinderOsc = this.ctx.createOscillator();
+      this.grinderOsc.type = 'sawtooth';
+      this.grinderOsc.frequency.setValueAtTime(148, now);
+      const motorLp = this.ctx.createBiquadFilter();
+      motorLp.type = 'lowpass';
+      motorLp.frequency.setValueAtTime(420, now);
+      this.grinderOsc.connect(motorLp);
+      motorLp.connect(this.grinderGain);
+      this.grinderOsc.start();
+
+      // Crunchy roasted-bean fracture noise
+      this.grinderNoise = this.ctx.createBufferSource();
+      this.grinderNoise.buffer = this.noiseBuffer;
+      this.grinderNoise.loop = true;
+      const crunchBp = this.ctx.createBiquadFilter();
+      crunchBp.type = 'bandpass';
+      crunchBp.frequency.setValueAtTime(1650, now);
+      crunchBp.Q.setValueAtTime(1.1, now);
+      const crunchGain = this.ctx.createGain();
+      crunchGain.gain.setValueAtTime(0.55, now);
+      this.grinderNoise.connect(crunchBp);
+      crunchBp.connect(crunchGain);
+      crunchGain.connect(this.grinderGain);
+      this.grinderNoise.start();
+    }
+    if (this.grinderGain) {
+      this.grinderGain.gain.setTargetAtTime(active && !this.muted ? 0.16 : 0, now, 0.04);
+    }
+  }
+
   silenceExtraction(): void {
     if (!this.ctx) return;
     const now = this.ctx.currentTime;
     this.pumpGain?.gain.setTargetAtTime(0, now, 0.04);
     this.trickleGain?.gain.setTargetAtTime(0, now, 0.04);
     this.channelGain?.gain.setTargetAtTime(0, now, 0.04);
+    this.grinderGain?.gain.setTargetAtTime(0, now, 0.04);
   }
 }
