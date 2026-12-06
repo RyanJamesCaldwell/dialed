@@ -105,11 +105,14 @@ describe('regression guards', () => {
     expect(espressoSceneSrc).not.toContain('shadow.map = null');
   });
 
-  it('routes scoop transfers through srcAbove before dipping so the spoon never clips the canister wall', () => {
+  it('routes scoop transfers through srcAbove with upward handle tilt (negative rotZ) so neither bowl nor handle clips', () => {
     expect(baristaStationSrc).not.toContain('lerpVectors(this.scoopRestPos, srcDip');
     expect(baristaStationSrc).toContain('lerpVectors(this.scoopRestPos, srcAbove');
     expect(baristaStationSrc).toContain('lerpVectors(srcAbove, srcDip');
     expect(baristaStationSrc).toContain('lerpVectors(srcDip, srcAbove');
+    // Handle extends along -X; positive rotZ pitches handle downward into canister/cup walls
+    expect(baristaStationSrc).not.toMatch(/rotZ\s*=\s*[^;\n]*0\.34/);
+    expect(baristaStationSrc).not.toMatch(/rotZ\s*=\s*[^;\n]*0\.9\s*\*\s*tilt/);
   });
 
   it('frames pull camera low enough that the 3D scale display clears the bottom telemetry HUD', () => {
