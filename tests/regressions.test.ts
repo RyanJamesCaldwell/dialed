@@ -98,4 +98,27 @@ describe('regression guards', () => {
     for (let i = 0; i < 80; i++) stepExtraction(shot, prep, false, 0.05);
     expect(shot.flowRateGps).toBeLessThan(0.04);
   });
+
+  it('renders HQ directly via AgX tone mapping without fragile bloom/PostProcessing or runtime shadow.map disposal', () => {
+    expect(espressoSceneSrc).not.toContain('PostProcessing');
+    expect(espressoSceneSrc).not.toContain('BloomNode');
+    expect(espressoSceneSrc).not.toContain('shadow.map = null');
+  });
+
+  it('routes scoop transfers through srcAbove before dipping so the spoon never clips the canister wall', () => {
+    expect(baristaStationSrc).not.toContain('lerpVectors(this.scoopRestPos, srcDip');
+    expect(baristaStationSrc).toContain('lerpVectors(this.scoopRestPos, srcAbove');
+    expect(baristaStationSrc).toContain('lerpVectors(srcAbove, srcDip');
+    expect(baristaStationSrc).toContain('lerpVectors(srcDip, srcAbove');
+  });
+
+  it('frames pull camera low enough that the 3D scale display clears the bottom telemetry HUD', () => {
+    const pullBlock = espressoSceneSrc.slice(
+      espressoSceneSrc.indexOf('pull: {'),
+      espressoSceneSrc.indexOf('result: {'),
+    );
+    const m = pullBlock.match(/target:\s*new THREE\.Vector3\(\s*[+-]?[0-9.]+\s*,\s*([+-]?[0-9.]+)/);
+    expect(m).not.toBeNull();
+    expect(Number(m![1])).toBeLessThanOrEqual(0.05);
+  });
 });

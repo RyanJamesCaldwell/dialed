@@ -64,6 +64,13 @@ try {
   await page.waitForTimeout(350);
   if (CAPTURE_DIR) await page.screenshot({ path: `${CAPTURE_DIR}/03-overview-e61.png` });
 
+  // 2b. Verify High Quality (HQ) mode renders cleanly with 0 errors
+  await page.evaluate(() => window.__DIALED__.scene.setQuality('high'));
+  await page.waitForTimeout(350);
+  if (CAPTURE_DIR) await page.screenshot({ path: `${CAPTURE_DIR}/04-overview-e61-hq.png` });
+  await page.evaluate(() => window.__DIALED__.scene.setQuality('balanced'));
+  await page.waitForTimeout(200);
+
   // 3. Complete a shot on Linea Mini, verify telemetry is non-zero, then grade & check idle sleep
   await page.evaluate(() => window.__DIALED__.debugSetState('pull-good', 'linea-mini'));
   await page.waitForTimeout(300);
@@ -87,6 +94,7 @@ try {
   await page.waitForTimeout(250);
   await page.evaluate(() => window.__DIALED__.debugSetState('pull-ready', 'linea-mini'));
   await page.waitForTimeout(250);
+  if (CAPTURE_DIR) await page.screenshot({ path: `${CAPTURE_DIR}/05-pull-ready-linea.png` });
 
   const resetTele = await page.evaluate(() => ({
     time: document.getElementById('tele-time')?.textContent?.trim(),

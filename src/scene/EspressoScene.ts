@@ -1,11 +1,9 @@
 import * as THREE from 'three';
-import { WebGPURenderer, PostProcessing, PMREMGenerator } from 'three/webgpu';
+import { WebGPURenderer, PMREMGenerator } from 'three/webgpu';
 import {
   Fn,
-  pass,
   float,
   vec2,
-  vec4,
   dot,
   fract,
   clamp,
@@ -14,7 +12,6 @@ import {
   screenCoordinate,
   agxToneMapping,
 } from 'three/tsl';
-import { bloom } from 'three/examples/jsm/tsl/display/BloomNode.js';
 import { RGBELoader } from 'three/examples/jsm/loaders/RGBELoader.js';
 import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js';
 import type { MachineId } from '../sim/machines';
@@ -68,13 +65,12 @@ export const CAMERA_PRESETS: Record<CameraPresetName, CameraPreset> = {
     target: new THREE.Vector3(0.0, -0.008, 0.125),
     fov: 34,
   },
-  // Side three-quarter hero shot: camera y=0.092 sits below the protruding naked basket (0.118)
-  // to reveal the perforated underside, above the glass rim (0.073) for crema, and tall enough
-  // for the top ~20% to clearly frame the E61 chrome mushroom bell & lever OR Linea Mini ivory brow & paddle
+  // Side three-quarter hero shot: frames the naked basket underside, glass, AND unobstructed 3D scale LED
+  // cleanly above the bottom telemetry pill & hold-to-pull drawer on 390x844 portrait phones
   pull: {
-    position: new THREE.Vector3(-0.178, 0.092, 0.435),
-    target: new THREE.Vector3(0.012, 0.078, 0.0),
-    fov: 38,
+    position: new THREE.Vector3(-0.186, 0.098, 0.472),
+    target: new THREE.Vector3(0.01, 0.042, 0.0),
+    fov: 39,
   },
   // Post-shot hero view: frames the freshly poured espresso glass & swirling crema in the upper half above the score card
   result: {
@@ -186,7 +182,6 @@ export class EspressoScene {
   readonly scene: THREE.Scene;
   readonly camera: THREE.PerspectiveCamera;
   renderer!: WebGPURenderer;
-  postProcessing: PostProcessing | null = null;
 
   quality: QualityTier;
   readonly portafilterGroup = new THREE.Group();
@@ -285,7 +280,6 @@ export class EspressoScene {
     this.buildScaleAndCup();
 
     onProgress?.(92, 'Configuring optics…');
-    this.rebuildPostProcessing();
 
     if (typeof ResizeObserver !== 'undefined') {
       this.resizeObserver = new ResizeObserver(() => this.resize());
@@ -337,14 +331,12 @@ export class EspressoScene {
     this.recovering = true;
     console.warn('WebGPU device lost — recreating renderer…');
     try {
-      this.disposePostProcessing();
       this.envRenderTarget?.dispose();
       this.envRenderTarget = null;
       this.renderer?.dispose();
       await this.createRenderer();
       await this.loadEnvironment();
       this.tangentsPrepared = false;
-      this.rebuildPostProcessing();
       this.invalidateShadows();
     } catch (err) {
       console.error('Renderer recovery failed:', err);
@@ -1014,17 +1006,8 @@ export class EspressoScene {
   setQuality(tier: QualityTier): void {
     if (this.quality === tier) return;
     this.quality = tier;
-    if (this.keyLight) {
-      const shadowSize = tier === 'high' && !this.isIOS ? 2048 : 1024;
-      if (this.keyLight.shadow.mapSize.x !== shadowSize) {
-        this.keyLight.shadow.mapSize.set(shadowSize, shadowSize);
-        this.keyLight.shadow.map?.dispose();
-        this.keyLight.shadow.map = null;
-      }
-    }
     this.resize();
-    this.rebuildPostProcessing();
-    this.invalidateShadows();
+    this.requestRender(0.4);
   }
 
   setCameraPreset(preset: CameraPresetName): void {
@@ -1114,40 +1097,6 @@ export class EspressoScene {
 
   onFrame(cb: (dt: number, elapsed: number) => void): void {
     this.onFrameCallbacks.push(cb);
-  }
-
-  private disposePostProcessing(): void {
-    if (this.postProcessing) {
-      const pp = this.postProcessing as unknown as { dispose?: () => void };
-      try {
-        pp.dispose?.();
-      } catch {
-        // Ignore disposal errors
-      }
-      this.postProcessing = null;
-    }
-  }
-
-  private rebuildPostProcessing(): void {
-    this.disposePostProcessing();
-    // Only run the 5-level HalfFloat bloom chain on opt-in High quality; Balanced & Low render directly
-    if (this.quality !== 'high') {
-      return;
-    }
-
-    try {
-      const pp = new PostProcessing(this.renderer);
-      const scenePass = pass(this.scene, this.camera);
-      const sceneColor = scenePass.getTextureNode('output');
-      // Clamp HalfFloat RGB before bloom to eliminate Inf/NaN fireflies that can flash iOS WebGPU black!
-      const safeRgb = sceneColor.rgb.max(0.0).min(48.0);
-      const bloomNode = bloom(vec4(safeRgb, float(1.0)), 0.07, 0.28, 1.38);
-      pp.outputNode = vec4(safeRgb.add(bloomNode.rgb), float(1.0));
-      this.postProcessing = pp;
-    } catch (err) {
-      console.warn('PostProcessing unavailable, falling back to direct render:', err);
-      this.postProcessing = null;
-    }
   }
 
   private handleResize = (): void => {
@@ -1341,17 +1290,7 @@ export class EspressoScene {
         cb(dt, this.elapsed);
       }
 
-      if (this.postProcessing && this.quality === 'high') {
-        try {
-          this.postProcessing.render();
-        } catch (err) {
-          console.warn('PostProcessing render failed, falling back to direct render:', err);
-          this.disposePostProcessing();
-          this.renderer.render(this.scene, this.camera);
-        }
-      } else {
-        this.renderer.render(this.scene, this.camera);
-      }
+      this.renderer.render(this.scene, this.camera);
       this.renderCount++;
 
       // Settle into zero-CPU/GPU idle sleep when camera has converged and nothing is animating
@@ -1392,7 +1331,6 @@ export class EspressoScene {
     }
     this.envRenderTarget?.dispose();
     this.envRenderTarget = null;
-    this.disposePostProcessing();
     this.renderer.dispose();
   }
 }

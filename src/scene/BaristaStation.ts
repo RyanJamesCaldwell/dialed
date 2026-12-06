@@ -413,19 +413,19 @@ export class BaristaStation {
 
   // Pre-allocated waypoints & scratch math objects (zero per-tick allocations in update())
   private readonly scoopRestPos = new THREE.Vector3(
-    BaristaStation.CANISTER_POS.x + 0.044,
-    BaristaStation.CANISTER_POS.y + 0.116,
-    BaristaStation.CANISTER_POS.z + 0.036,
+    BaristaStation.CANISTER_POS.x + 0.036,
+    BaristaStation.CANISTER_POS.y + 0.126,
+    BaristaStation.CANISTER_POS.z + 0.028,
   );
   private readonly canisterDipPos = new THREE.Vector3(
-    BaristaStation.CANISTER_POS.x + 0.004,
-    BaristaStation.CANISTER_POS.y + 0.078,
-    BaristaStation.CANISTER_POS.z + 0.004,
+    BaristaStation.CANISTER_POS.x + 0.002,
+    BaristaStation.CANISTER_POS.y + 0.094,
+    BaristaStation.CANISTER_POS.z + 0.002,
   );
   private readonly canisterAbovePos = new THREE.Vector3(
-    BaristaStation.CANISTER_POS.x + 0.006,
-    BaristaStation.CANISTER_POS.y + 0.142,
-    BaristaStation.CANISTER_POS.z + 0.006,
+    BaristaStation.CANISTER_POS.x + 0.002,
+    BaristaStation.CANISTER_POS.y + 0.152,
+    BaristaStation.CANISTER_POS.z + 0.002,
   );
   private readonly cupDipPos = new THREE.Vector3(
     BaristaStation.SCALE_POS.x - 0.004,
@@ -1521,31 +1521,47 @@ export class BaristaStation {
       let rotY = -0.32;
       const visualScoopCap = Math.min(this.maxScoopBeans, Math.max(4, Math.round(tr.totalBeans * 0.5)));
 
-      if (t < 0.24) {
-        const u = t / 0.24;
+      if (t < 0.12) {
+        // Stage 1: Move cleanly above the source rim before descending (never slices through wall)
+        const u = t / 0.12;
         const ease = u * u * (3 - 2 * u);
-        this.scratchPos.lerpVectors(this.scoopRestPos, srcDip, ease);
-        rotZ = THREE.MathUtils.lerp(-0.18, isToCup ? 0.34 : 0.24, ease);
+        this.scratchPos.lerpVectors(this.scoopRestPos, srcAbove, ease);
+        this.scratchPos.y += Math.sin(u * Math.PI) * 0.01;
+        rotZ = THREE.MathUtils.lerp(-0.18, 0.08, ease);
         rotY = THREE.MathUtils.lerp(-0.32, isToCup ? -0.15 : 0.25, ease);
-        this.setScoopBeanCount(u > 0.5 ? Math.round(((u - 0.5) / 0.5) * visualScoopCap) : 0);
+        this.setScoopBeanCount(0);
+      } else if (t < 0.26) {
+        // Stage 2: Descend strictly vertically into the open mouth to scoop
+        const u = (t - 0.12) / 0.14;
+        const ease = u * u * (3 - 2 * u);
+        this.scratchPos.lerpVectors(srcAbove, srcDip, ease);
+        rotZ = THREE.MathUtils.lerp(0.08, isToCup ? 0.34 : 0.24, ease);
+        rotY = isToCup ? -0.15 : 0.25;
+        this.setScoopBeanCount(u > 0.45 ? Math.round(((u - 0.45) / 0.55) * visualScoopCap) : 0);
 
         if (!isToCup && u > 0.65 && tr.transferredSoFar === 0) {
           tr.transferredSoFar = tr.totalBeans;
           tr.onDeltaBeans(-tr.totalBeans);
         }
-      } else if (t < 0.5) {
-        const u = (t - 0.24) / 0.26;
+      } else if (t < 0.38) {
+        // Stage 3: Lift strictly vertically out of the mouth until fully above the rim
+        const u = (t - 0.26) / 0.12;
+        const ease = u * u * (3 - 2 * u);
+        this.scratchPos.lerpVectors(srcDip, srcAbove, ease);
+        rotZ = THREE.MathUtils.lerp(isToCup ? 0.34 : 0.24, 0.12, ease);
+        rotY = isToCup ? -0.15 : 0.25;
+        this.setScoopBeanCount(visualScoopCap);
+      } else if (t < 0.54) {
+        // Stage 4: Carry horizontally above both rims from source to destination
+        const u = (t - 0.38) / 0.16;
         const ease = u * u * (3 - 2 * u);
         this.scratchPos.lerpVectors(srcAbove, dstAbove, ease);
-        this.scratchPos.y += Math.sin(u * Math.PI) * 0.026;
-        if (u < 0.28) {
-          this.scratchPos.lerpVectors(srcDip, this.scratchPos, u / 0.28);
-        }
-        rotZ = THREE.MathUtils.lerp(0.15, -0.05, ease);
+        this.scratchPos.y += Math.sin(u * Math.PI) * 0.022;
+        rotZ = THREE.MathUtils.lerp(0.12, -0.05, ease);
         rotY = THREE.MathUtils.lerp(isToCup ? -0.15 : 0.25, isToCup ? 0.12 : -0.18, ease);
         this.setScoopBeanCount(visualScoopCap);
       } else if (t < 0.84) {
-        const u = (t - 0.5) / 0.34;
+        const u = (t - 0.54) / 0.3;
         const tilt = Math.sin(u * Math.PI);
         this.scratchPos.copy(dstAbove);
         this.scratchPos.y += Math.sin(elapsed * 15) * 0.0022;
@@ -1555,7 +1571,7 @@ export class BaristaStation {
         const remainingFrac = Math.max(0, 1 - u * 1.12);
         this.setScoopBeanCount(Math.round(visualScoopCap * remainingFrac));
 
-        tr.spawnAccum += dt * (tr.totalBeans / (tr.duration * 0.34));
+        tr.spawnAccum += dt * (tr.totalBeans / (tr.duration * 0.3));
         const emitCount = Math.floor(tr.spawnAccum);
         if (emitCount > 0) {
           tr.spawnAccum -= emitCount;
