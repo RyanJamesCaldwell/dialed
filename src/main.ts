@@ -1,0 +1,670 @@
+import { EspressoScene, type QualityTier } from './scene/EspressoScene';
+import { ExtractionVisuals } from './scene/ExtractionVisuals';
+import { PrepVisuals, type GamePhase } from './scene/PrepVisuals';
+import { SoundEngine } from './audio/soundEngine';
+import {
+  createDefaultPrep,
+  createInitialShotState,
+  stepExtraction,
+  type PrepState,
+  type ShotState,
+} from './sim/extraction';
+import { gradeShot } from './sim/grading';
+import { renderResultCard } from './ui/resultCard';
+
+const canvas = document.getElementById('scene-canvas') as HTMLCanvasElement;
+const loaderEl = document.getElementById('loader') as HTMLDivElement;
+const loaderFillEl = document.getElementById('loader-fill') as HTMLDivElement;
+const loaderStatusEl = document.getElementById('loader-status') as HTMLDivElement;
+const btnQuality = document.getElementById('btn-quality') as HTMLButtonElement;
+const btnMute = document.getElementById('btn-mute') as HTMLButtonElement;
+const phasePill = document.getElementById('phase-pill') as HTMLSpanElement;
+const stepDots = Array.from(document.querySelectorAll<HTMLSpanElement>('#step-dots .dot'));
+const telemetryEl = document.getElementById('telemetry') as HTMLDivElement;
+const teleTime = document.getElementById('tele-time') as HTMLSpanElement;
+const teleWeight = document.getElementById('tele-weight') as HTMLSpanElement;
+const teleFlow = document.getElementById('tele-flow') as HTMLSpanElement;
+const controlsLayer = document.getElementById('controls-layer') as HTMLElement;
+const resultOverlay = document.getElementById('result-overlay') as HTMLElement;
+
+const espressoScene = new EspressoScene(canvas);
+const sound = new SoundEngine();
+let extractionVisuals: ExtractionVisuals;
+let prepVisuals: PrepVisuals;
+
+let phase: GamePhase = 'dose';
+let prep: PrepState = {
+  ...createDefaultPrep(),
+  doseGrams: 16.0,
+  grindSetting: 4.2,
+  distribution: 0.18,
+  tampPressure: 0.0,
+  tampTilt: 0.0,
+  tiltAngleRad: Math.PI,
+};
+let shot: ShotState = createInitialShotState(prep);
+let pumpHeld = false;
+let shotCompleted = false;
+let tampHeld = false;
+let tampCalibratedClicked = false;
+let deviceTiltX = 0;
+let deviceTiltY = 0;
+let wdtCursor = { x: 0, y: 0, active: false };
+let wdtPrevAngle: number | null = null;
+let wdtOrbitAccum = 0;
+let lastWdtSoundTime = 0;
+let lastDoseTickWeight = 16.0;
+
+// Listen for mobile device tilt (DeviceOrientationEvent) during tamp
+window.addEventListener('deviceorientation', (e) => {
+  if (typeof e.gamma === 'number' && typeof e.beta === 'number') {
+    deviceTiltX = Math.max(-1, Math.min(1, e.gamma / 22));
+    deviceTiltY = Math.max(-1, Math.min(1, (e.beta - 45) / 22));
+  }
+});
+
+function syncQualityButton(tier: QualityTier) {
+  btnQuality.textContent = tier === 'high' ? 'HQ' : 'LQ';
+  btnQuality.classList.toggle('low', tier === 'low');
+}
+syncQualityButton(espressoScene.quality);
+
+btnQuality.addEventListener('click', () => {
+  const next: QualityTier = espressoScene.quality === 'high' ? 'low' : 'high';
+  espressoScene.setQuality(next);
+  syncQualityButton(next);
+});
+
+btnMute.addEventListener('click', () => {
+  sound.unlock();
+  const next = !sound.isMuted();
+  sound.setMuted(next);
+  btnMute.textContent = next ? 'OFF' : 'SFX';
+  btnMute.classList.toggle('muted', next);
+});
+
+const STEP_ORDER: GamePhase[] = ['dose', 'grind', 'distribute', 'tamp', 'pull'];
+
+function syncStepDots() {
+  const idx = STEP_ORDER.indexOf(phase === 'lockin' ? 'pull' : phase === 'result' ? 'pull' : phase);
+  stepDots.forEach((dot, i) => {
+    dot.classList.toggle('done', i < idx || phase === 'result');
+    dot.classList.toggle('active', i === idx && phase !== 'result');
+  });
+}
+
+function setPhase(next: GamePhase) {
+  phase = next;
+  syncStepDots();
+  pumpHeld = false;
+  tampHeld = false;
+  wdtCursor.active = false;
+
+  if (next === 'dose' || next === 'grind' || next === 'distribute' || next === 'tamp') {
+    espressoScene.setCameraPreset('prep');
+    telemetryEl.classList.add('hidden');
+  } else {
+    espressoScene.setCameraPreset('pull');
+  }
+
+  switch (next) {
+    case 'dose':
+      phasePill.textContent = '1 · DOSE';
+      renderDoseUI();
+      break;
+    case 'grind':
+      phasePill.textContent = '2 · GRIND';
+      renderGrindUI();
+      break;
+    case 'distribute':
+      phasePill.textContent = '3 · WDT';
+      renderDistributeUI();
+      break;
+    case 'tamp':
+      phasePill.textContent = '4 · TAMP';
+      renderTampUI();
+      break;
+    case 'lockin':
+      phasePill.textContent = 'LOCKING';
+      controlsLayer.innerHTML = '';
+      sound.playPortafilterLock();
+      window.setTimeout(() => {
+        if (phase === 'lockin') setPhase('pull');
+      }, 650);
+      break;
+    case 'pull':
+      phasePill.textContent = '5 · PULL';
+      shot = createInitialShotState(prep);
+      shotCompleted = false;
+      extractionVisuals.reset();
+      telemetryEl.classList.remove('hidden');
+      renderPullUI();
+      break;
+    case 'result': {
+      phasePill.textContent = 'GRADED';
+      sound.silenceExtraction();
+      controlsLayer.innerHTML = '';
+      const grade = gradeShot(shot, prep);
+      renderResultCard(resultOverlay, grade, shot, startNewRound);
+      break;
+    }
+  }
+}
+
+function startNewRound() {
+  prep = {
+    ...createDefaultPrep(),
+    doseGrams: 16.0,
+    grindSetting: 4.2,
+    distribution: 0.18,
+    tampPressure: 0.0,
+    tampTilt: 0.0,
+    tiltAngleRad: Math.PI,
+  };
+  shot = createInitialShotState(prep);
+  shotCompleted = false;
+  extractionVisuals.reset();
+  espressoScene.updateScaleDisplay(16.0, 0);
+  setPhase('dose');
+}
+
+function renderDoseUI() {
+  const pct = ((prep.doseGrams - 16) / 4) * 100;
+  controlsLayer.innerHTML = `
+    <div class="control-card">
+      <div class="control-header">
+        <span class="control-title">Dose Basket</span>
+        <span class="control-readout" id="dose-val">${prep.doseGrams.toFixed(1)}g</span>
+      </div>
+      <div class="control-hint">Drag across the scale to fill grounds (target 18.0g)</div>
+      <div class="dose-track" id="dose-track">
+        <div class="dose-fill" id="dose-fill" style="width:${pct}%"></div>
+        <div class="dose-target-line"></div>
+        <div class="dose-labels">
+          <span>16.0g</span>
+          <span>18.0g</span>
+          <span>20.0g</span>
+        </div>
+      </div>
+      <button id="btn-next-grind" class="primary-btn" type="button">Lock Dose</button>
+    </div>
+  `;
+
+  const track = document.getElementById('dose-track') as HTMLDivElement;
+  const fill = document.getElementById('dose-fill') as HTMLDivElement;
+  const valEl = document.getElementById('dose-val') as HTMLSpanElement;
+
+  const updateFromPointer = (clientX: number) => {
+    const rect = track.getBoundingClientRect();
+    const frac = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    const grams = Math.round((16 + frac * 4) * 10) / 10;
+    prep.doseGrams = grams;
+    fill.style.width = `${frac * 100}%`;
+    valEl.textContent = `${grams.toFixed(1)}g`;
+    espressoScene.updateScaleDisplay(grams, 0);
+    if (Math.abs(grams - lastDoseTickWeight) >= 0.2) {
+      lastDoseTickWeight = grams;
+      sound.playDoseTick();
+    }
+  };
+
+  let dragging = false;
+  track.addEventListener('pointerdown', (e) => {
+    sound.unlock();
+    dragging = true;
+    track.setPointerCapture(e.pointerId);
+    updateFromPointer(e.clientX);
+  });
+  track.addEventListener('pointermove', (e) => {
+    if (!dragging) return;
+    updateFromPointer(e.clientX);
+  });
+  track.addEventListener('pointerup', () => {
+    dragging = false;
+  });
+
+  document.getElementById('btn-next-grind')?.addEventListener('click', () => {
+    sound.unlock();
+    sound.playDialClick();
+    setPhase('grind');
+  });
+}
+
+function renderGrindUI() {
+  const describeGrind = (v: number) => {
+    if (v < 2.2) return 'Turkish / Choke';
+    if (v < 3.1) return 'Fine Espresso';
+    if (v <= 4.0) return 'Sweet Spot';
+    if (v < 5.8) return 'Medium-Coarse';
+    return 'Coarse / Gusher';
+  };
+
+  const angleDeg = ((prep.grindSetting - 1) / 8) * 270 - 135;
+
+  controlsLayer.innerHTML = `
+    <div class="control-card">
+      <div class="control-header">
+        <span class="control-title">Grind Setting</span>
+        <span class="control-readout" id="grind-val">${prep.grindSetting.toFixed(1)} · ${describeGrind(prep.grindSetting)}</span>
+      </div>
+      <div class="control-hint">Finer slows flow & builds pressure · Coarser runs fast</div>
+      <div class="grind-dial-wrap">
+        <div class="grind-dial" id="grind-dial">
+          <div class="grind-dial-notch" id="grind-notch" style="transform:rotate(${angleDeg}deg)"></div>
+        </div>
+        <div class="grind-scale-meta">
+          <input id="grind-range" class="grind-range-input" type="range" min="1.0" max="9.0" step="0.1" value="${prep.grindSetting.toFixed(1)}" />
+          <div class="grind-endpoints"><span>1.0 Fine</span><span>5.0</span><span>9.0 Coarse</span></div>
+        </div>
+      </div>
+      <button id="btn-next-wdt" class="primary-btn" type="button">Set Grind</button>
+    </div>
+  `;
+
+  const range = document.getElementById('grind-range') as HTMLInputElement;
+  const valEl = document.getElementById('grind-val') as HTMLSpanElement;
+  const notch = document.getElementById('grind-notch') as HTMLDivElement;
+  const dial = document.getElementById('grind-dial') as HTMLDivElement;
+
+  let lastClickStep = Math.round(prep.grindSetting * 5);
+
+  const applyGrind = (v: number) => {
+    const clamped = Math.round(Math.max(1.0, Math.min(9.0, v)) * 10) / 10;
+    prep.grindSetting = clamped;
+    range.value = clamped.toFixed(1);
+    valEl.textContent = `${clamped.toFixed(1)} · ${describeGrind(clamped)}`;
+    const deg = ((clamped - 1) / 8) * 270 - 135;
+    notch.style.transform = `rotate(${deg}deg)`;
+    const step = Math.round(clamped * 5);
+    if (step !== lastClickStep) {
+      lastClickStep = step;
+      sound.playDialClick();
+    }
+  };
+
+  range.addEventListener('input', () => {
+    sound.unlock();
+    applyGrind(parseFloat(range.value));
+  });
+
+  // Also allow dragging horizontally/vertically on the rotary dial itself
+  let dialDragStartX = 0;
+  let dialStartVal = prep.grindSetting;
+  dial.addEventListener('pointerdown', (e) => {
+    sound.unlock();
+    dialDragStartX = e.clientX;
+    dialStartVal = prep.grindSetting;
+    dial.setPointerCapture(e.pointerId);
+  });
+  dial.addEventListener('pointermove', (e) => {
+    if (!dial.hasPointerCapture(e.pointerId)) return;
+    applyGrind(dialStartVal + (e.clientX - dialDragStartX) * 0.04);
+  });
+
+  document.getElementById('btn-next-wdt')?.addEventListener('click', () => {
+    sound.unlock();
+    sound.playDialClick();
+    setPhase('distribute');
+  });
+}
+
+function renderDistributeUI() {
+  wdtOrbitAccum = 0;
+  wdtPrevAngle = null;
+
+  controlsLayer.innerHTML = `
+    <div class="control-card">
+      <div class="control-header">
+        <span class="control-title">Distribute (WDT)</span>
+        <span class="control-readout" id="wdt-status">Clumpy</span>
+      </div>
+      <div class="control-hint">Swipe in smooth circles to break clumps and level the bed</div>
+      <div class="wdt-pad" id="wdt-pad">
+        <div class="wdt-ring" id="wdt-ring">SWIRL</div>
+        <div class="wdt-cursor-dot" id="wdt-dot"></div>
+      </div>
+      <button id="btn-next-tamp" class="primary-btn" type="button">Ready to Tamp</button>
+    </div>
+  `;
+
+  const pad = document.getElementById('wdt-pad') as HTMLDivElement;
+  const dot = document.getElementById('wdt-dot') as HTMLDivElement;
+  const statusEl = document.getElementById('wdt-status') as HTMLSpanElement;
+
+  const updateLabel = () => {
+    if (prep.distribution < 0.42) statusEl.textContent = 'Clumpy';
+    else if (prep.distribution < 0.72) statusEl.textContent = 'Leveling…';
+    else if (prep.distribution < 0.9) statusEl.textContent = 'Even Bed';
+    else statusEl.textContent = 'Silky Level';
+  };
+  updateLabel();
+
+  const onSwipe = (clientX: number, clientY: number) => {
+    const rect = pad.getBoundingClientRect();
+    const nx = ((clientX - rect.left) / rect.width) * 2 - 1;
+    const ny = ((clientY - rect.top) / rect.height) * 2 - 1;
+    const mag = Math.hypot(nx, ny);
+    const clampedX = mag > 1 ? nx / mag : nx;
+    const clampedY = mag > 1 ? ny / mag : ny;
+
+    wdtCursor.x = clampedX;
+    wdtCursor.y = clampedY;
+
+    dot.style.opacity = '1';
+    dot.style.left = `${((clampedX + 1) * 0.5) * 100}%`;
+    dot.style.top = `${((clampedY + 1) * 0.5) * 100}%`;
+
+    if (mag > 0.14) {
+      const angle = Math.atan2(ny, nx);
+      if (wdtPrevAngle !== null) {
+        let delta = angle - wdtPrevAngle;
+        if (delta > Math.PI) delta -= Math.PI * 2;
+        if (delta < -Math.PI) delta += Math.PI * 2;
+        wdtOrbitAccum += Math.abs(delta);
+        // ~3 full smooth circles brings distribution from 0.18 up to 0.98
+        prep.distribution = Math.min(0.99, 0.18 + (wdtOrbitAccum / (Math.PI * 6.2)) * 0.81);
+        updateLabel();
+
+        const now = performance.now();
+        if (now - lastWdtSoundTime > 95) {
+          lastWdtSoundTime = now;
+          sound.playWdtRustle();
+        }
+      }
+      wdtPrevAngle = angle;
+    }
+  };
+
+  pad.addEventListener('pointerdown', (e) => {
+    sound.unlock();
+    wdtCursor.active = true;
+    wdtPrevAngle = null;
+    pad.setPointerCapture(e.pointerId);
+    onSwipe(e.clientX, e.clientY);
+  });
+  pad.addEventListener('pointermove', (e) => {
+    if (!wdtCursor.active) return;
+    onSwipe(e.clientX, e.clientY);
+  });
+  pad.addEventListener('pointerup', () => {
+    wdtCursor.active = false;
+    dot.style.opacity = '0';
+  });
+
+  document.getElementById('btn-next-tamp')?.addEventListener('click', () => {
+    sound.unlock();
+    sound.playDialClick();
+    setPhase('tamp');
+  });
+}
+
+function renderTampUI() {
+  prep.tampPressure = 0;
+  prep.tampTilt = 0;
+  tampCalibratedClicked = false;
+
+  controlsLayer.innerHTML = `
+    <div class="control-card">
+      <div class="control-header">
+        <span class="control-title">Tamp Puck</span>
+        <span class="control-readout" id="tamp-val">0 kg</span>
+      </div>
+      <div class="control-hint">Press & hold to 15 kg · Keep level (tilt phone or drag)</div>
+      <div class="tamp-meters">
+        <div class="tamp-bar-wrap">
+          <div class="tamp-bar-label"><span>PRESSURE</span><span>TARGET 15 kg</span></div>
+          <div class="tamp-bar">
+            <div class="tamp-bar-sweet"></div>
+            <div class="tamp-bar-fill" id="tamp-fill"></div>
+          </div>
+        </div>
+        <div class="level-bubble-ring" title="Tamp level">
+          <div class="level-bubble" id="tamp-bubble"></div>
+        </div>
+      </div>
+      <button id="btn-tamp" class="primary-btn" type="button">Hold to Tamp</button>
+    </div>
+  `;
+
+  const btnTamp = document.getElementById('btn-tamp') as HTMLButtonElement;
+  let pointerOriginX = 0;
+  let pointerOriginY = 0;
+
+  btnTamp.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    sound.unlock();
+    tampHeld = true;
+    tampCalibratedClicked = false;
+    pointerOriginX = e.clientX;
+    pointerOriginY = e.clientY;
+    btnTamp.setPointerCapture(e.pointerId);
+    btnTamp.classList.add('pulling');
+    btnTamp.textContent = 'Compacting… Keep Level';
+    sound.playTampThud(false);
+  });
+
+  btnTamp.addEventListener('pointermove', (e) => {
+    if (!tampHeld) return;
+    const dx = Math.max(-1, Math.min(1, (e.clientX - pointerOriginX) / 70));
+    const dy = Math.max(-1, Math.min(1, (e.clientY - pointerOriginY) / 70));
+    const tx = Math.max(-1, Math.min(1, dx + deviceTiltX));
+    const ty = Math.max(-1, Math.min(1, dy + deviceTiltY));
+    prep.tampTilt = Math.min(1, Math.hypot(tx, ty));
+    if (prep.tampTilt > 0.05) {
+      prep.tiltAngleRad = Math.atan2(ty, tx);
+    }
+  });
+
+  const finishTamp = () => {
+    if (!tampHeld) return;
+    tampHeld = false;
+    btnTamp.classList.remove('pulling');
+    if (prep.tampPressure >= 0.25) {
+      setPhase('lockin');
+    } else {
+      btnTamp.textContent = 'Hold to Tamp';
+    }
+  };
+
+  btnTamp.addEventListener('pointerup', finishTamp);
+  btnTamp.addEventListener('pointercancel', finishTamp);
+}
+
+function renderPullUI() {
+  controlsLayer.innerHTML = `
+    <div class="control-card">
+      <div class="control-header">
+        <span class="control-title">Pull Shot</span>
+        <span class="control-readout">Target ${(prep.doseGrams * 2).toFixed(0)}g</span>
+      </div>
+      <div class="control-hint">Hold to run pump · Release to stop & grade</div>
+      <button id="btn-pull" class="primary-btn" type="button">Hold to Pull</button>
+    </div>
+  `;
+
+  const btnPull = document.getElementById('btn-pull') as HTMLButtonElement;
+
+  const startPump = (e: Event) => {
+    e.preventDefault();
+    if (shotCompleted) return;
+    sound.unlock();
+    pumpHeld = true;
+    btnPull.classList.add('pulling');
+    btnPull.textContent = 'Pulling… Release to Stop';
+  };
+
+  const stopPump = (e: Event) => {
+    e.preventDefault();
+    if (!pumpHeld) return;
+    pumpHeld = false;
+    btnPull.classList.remove('pulling');
+    if (shot.elapsedSec >= 2.0) {
+      shotCompleted = true;
+      btnPull.disabled = true;
+      btnPull.textContent = 'Finishing Drips…';
+      window.setTimeout(() => {
+        if (phase === 'pull') setPhase('result');
+      }, 650);
+    } else {
+      btnPull.textContent = 'Hold to Pull';
+    }
+  };
+
+  btnPull.addEventListener('pointerdown', startPump);
+  window.addEventListener('pointerup', stopPump);
+  window.addEventListener('pointercancel', stopPump);
+}
+
+function updateTelemetryUI() {
+  teleTime.innerHTML = `${shot.elapsedSec.toFixed(1).padStart(4, '0')}<small>s</small>`;
+  teleWeight.innerHTML = `${shot.yieldGrams.toFixed(1).padStart(4, '0')}<small>g</small>`;
+  teleFlow.innerHTML = `${shot.flowRateGps.toFixed(1)}<small>g/s</small>`;
+  if (phase === 'pull' || phase === 'result') {
+    espressoScene.updateScaleDisplay(shot.yieldGrams, shot.elapsedSec);
+  }
+}
+
+function updateTampFrame(dt: number) {
+  if (phase !== 'tamp') return;
+  if (tampHeld) {
+    prep.tampPressure = Math.min(1.0, prep.tampPressure + dt * 0.58);
+    if (!tampCalibratedClicked && prep.tampPressure >= 0.72) {
+      tampCalibratedClicked = true;
+      sound.playTampThud(true);
+    }
+  }
+  const fill = document.getElementById('tamp-fill');
+  const val = document.getElementById('tamp-val');
+  const bubble = document.getElementById('tamp-bubble');
+  if (fill) fill.style.width = `${prep.tampPressure * 100}%`;
+  if (val) val.textContent = `${Math.round(prep.tampPressure * 20)} kg`;
+  if (bubble) {
+    const bx = Math.cos(prep.tiltAngleRad) * prep.tampTilt * 16;
+    const by = Math.sin(prep.tiltAngleRad) * prep.tampTilt * 16;
+    bubble.style.transform = `translate(${bx.toFixed(1)}px, ${by.toFixed(1)}px)`;
+    bubble.style.background = prep.tampTilt < 0.25 ? '#7dc486' : prep.tampTilt < 0.5 ? '#f0b873' : '#e06a50';
+  }
+}
+
+async function boot() {
+  try {
+    await espressoScene.init((pct, label) => {
+      loaderFillEl.style.width = `${pct}%`;
+      loaderStatusEl.textContent = label;
+    });
+
+    extractionVisuals = new ExtractionVisuals(espressoScene.scene);
+    prepVisuals = new PrepVisuals(espressoScene.portafilterGroup);
+
+    setPhase('dose');
+    espressoScene.updateScaleDisplay(prep.doseGrams, 0);
+
+    espressoScene.onFrame((dt, elapsed) => {
+      updateTampFrame(dt);
+      prepVisuals.update(phase, prep, wdtCursor, tampHeld, dt);
+
+      if (phase === 'pull' || phase === 'result') {
+        stepExtraction(shot, prep, pumpHeld, dt);
+        extractionVisuals.update(shot, dt, elapsed, espressoScene.basketWetnessUniform);
+        sound.updateExtraction(shot, dt);
+        updateTelemetryUI();
+      }
+    });
+
+    // Debug state controller for automated Playwright verification across every game state
+    (window as unknown as Record<string, unknown>).__DIALED__ = {
+      scene: espressoScene,
+      ready: true,
+      debugSetState(state: string) {
+        resultOverlay.classList.add('hidden');
+        if (state === 'dose') {
+          prep = { ...createDefaultPrep(), doseGrams: 18.0, distribution: 0.22, tampPressure: 0 };
+          prepVisuals.snapLockin(false);
+          setPhase('dose');
+          espressoScene.camera.position.set(-0.082, 0.268, 0.242);
+          prepVisuals.update('dose', prep, wdtCursor, false, 0.016);
+        } else if (state === 'grind') {
+          prep = { ...createDefaultPrep(), doseGrams: 18.0, grindSetting: 3.5, distribution: 0.22 };
+          prepVisuals.snapLockin(false);
+          setPhase('grind');
+          espressoScene.camera.position.set(-0.082, 0.268, 0.242);
+          prepVisuals.update('grind', prep, wdtCursor, false, 0.016);
+        } else if (state === 'distribute') {
+          prep = { ...createDefaultPrep(), doseGrams: 18.0, grindSetting: 3.5, distribution: 0.65 };
+          wdtCursor = { x: 0.35, y: 0.2, active: true };
+          prepVisuals.snapLockin(false);
+          setPhase('distribute');
+          espressoScene.camera.position.set(-0.082, 0.268, 0.242);
+          prepVisuals.update('distribute', prep, wdtCursor, false, 0.016);
+        } else if (state === 'tamp') {
+          prep = { ...createDefaultPrep(), doseGrams: 18.0, grindSetting: 3.5, distribution: 0.92 };
+          prepVisuals.snapLockin(false);
+          setPhase('tamp');
+          prep.tampPressure = 0.74;
+          prep.tampTilt = 0.06;
+          espressoScene.camera.position.set(-0.082, 0.268, 0.242);
+          tampHeld = true;
+          updateTampFrame(0.016);
+          prepVisuals.update('tamp', prep, wdtCursor, true, 0.016);
+        } else if (state === 'pull-good' || state === 'pull-mid') {
+          prep = createDefaultPrep();
+          prepVisuals.snapLockin(true);
+          setPhase('pull');
+          shot = createInitialShotState(prep);
+          for (let i = 0; i < 420; i++) stepExtraction(shot, prep, true, 0.05); // 21s
+          pumpHeld = true;
+          prepVisuals.update('pull', prep, wdtCursor, false, 0.016);
+          extractionVisuals.update(shot, 0.016, 21.0, espressoScene.basketWetnessUniform);
+          updateTelemetryUI();
+        } else if (state === 'pull-channeling') {
+          prep = {
+            ...createDefaultPrep(),
+            grindSetting: 4.5,
+            distribution: 0.2,
+            tampTilt: 0.85,
+            tiltAngleRad: Math.PI, // 9 o'clock
+          };
+          prepVisuals.snapLockin(true);
+          setPhase('pull');
+          shot = createInitialShotState(prep);
+          for (let i = 0; i < 280; i++) stepExtraction(shot, prep, true, 0.05); // 14s
+          pumpHeld = true;
+          prepVisuals.update('pull', prep, wdtCursor, false, 0.016);
+          extractionVisuals.update(shot, 0.016, 14.0, espressoScene.basketWetnessUniform);
+          updateTelemetryUI();
+        } else if (state === 'result-good') {
+          prep = createDefaultPrep();
+          prepVisuals.snapLockin(true);
+          shot = createInitialShotState(prep);
+          for (let i = 0; i < 550; i++) stepExtraction(shot, prep, true, 0.05); // 27.5s -> ~36g
+          pumpHeld = false;
+          extractionVisuals.update(shot, 0.016, 27.5, espressoScene.basketWetnessUniform);
+          setPhase('result');
+        } else if (state === 'result-channeling') {
+          prep = {
+            ...createDefaultPrep(),
+            grindSetting: 5.2,
+            distribution: 0.22,
+            tampTilt: 0.82,
+            tiltAngleRad: Math.PI, // 9 o'clock
+          };
+          prepVisuals.snapLockin(true);
+          shot = createInitialShotState(prep);
+          for (let i = 0; i < 340; i++) stepExtraction(shot, prep, true, 0.05); // 17s fast channeled
+          pumpHeld = false;
+          extractionVisuals.update(shot, 0.016, 17.0, espressoScene.basketWetnessUniform);
+          setPhase('result');
+        }
+      },
+    };
+
+    requestAnimationFrame(() => {
+      loaderEl.classList.add('hidden');
+    });
+  } catch (err) {
+    console.error('Failed to boot Dialed:', err);
+    loaderStatusEl.textContent = 'WebGPU/WebGL2 unavailable on this device.';
+  }
+}
+
+boot();
