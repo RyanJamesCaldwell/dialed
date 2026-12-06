@@ -138,6 +138,24 @@ export class SoundEngine {
     this.muted = muted;
     if (this.masterGain && this.ctx) {
       this.masterGain.gain.setTargetAtTime(muted ? 0 : 0.72, this.ctx.currentTime, 0.03);
+      if (muted && this.ctx.state === 'running') {
+        window.setTimeout(() => {
+          if (this.muted && this.ctx && this.ctx.state === 'running') {
+            void this.ctx.suspend();
+          }
+        }, 120);
+      } else if (!muted && this.ctx.state === 'suspended') {
+        void this.ctx.resume();
+      }
+    }
+  }
+
+  setBackgroundSuspended(suspended: boolean): void {
+    if (!this.ctx) return;
+    if (suspended && this.ctx.state === 'running') {
+      void this.ctx.suspend();
+    } else if (!suspended && !this.muted && this.ctx.state === 'suspended') {
+      void this.ctx.resume();
     }
   }
 

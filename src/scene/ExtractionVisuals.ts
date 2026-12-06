@@ -232,6 +232,7 @@ export class ExtractionVisuals {
   private jetUniforms: ReturnType<typeof createChannelJetMaterial>;
 
   private swirlPhase = 0;
+  private beadsWereVisible = true;
 
   // Inner glass dimensions matching EspressoScene cup geometry
   private readonly liquidBottomY = EspressoScene.CUP_BASE_Y + 0.0102;
@@ -392,15 +393,20 @@ export class ExtractionVisuals {
             ? 0.45
             : 0;
 
-    // Pull beads inward as cone forms
-    const pullIn =
-      shot.streamStage === 'stream' ? 0.62 : shot.streamStage === 'cone' ? 0.4 : 0.0;
-
-    for (let i = 0; i < this.beadsData.length; i++) {
-      const b = this.beadsData[i];
-      if (beadActivity <= 0.02) {
-        this.dummy.scale.set(0, 0, 0);
-      } else {
+    // Pull beads inward as cone forms; skip matrix uploads completely when inactive
+    if (beadActivity <= 0.02) {
+      if (this.beadsWereVisible) {
+        this.beadsMesh.count = 0;
+        this.beadsMesh.visible = false;
+        this.beadsWereVisible = false;
+      }
+    } else {
+      const pullIn =
+        shot.streamStage === 'stream' ? 0.62 : shot.streamStage === 'cone' ? 0.4 : 0.0;
+      this.beadsMesh.count = this.beadsData.length;
+      this.beadsMesh.visible = true;
+      for (let i = 0; i < this.beadsData.length; i++) {
+        const b = this.beadsData[i];
         const r = b.baseRadius * (1 - pullIn);
         const swell = b.size * beadActivity * (0.8 + 0.25 * Math.sin(elapsed * 5.0 + b.phase));
         this.dummy.position.set(
@@ -409,11 +415,12 @@ export class ExtractionVisuals {
           Math.sin(b.baseAngle) * r,
         );
         this.dummy.scale.set(swell, swell * 1.25, swell);
+        this.dummy.updateMatrix();
+        this.beadsMesh.setMatrixAt(i, this.dummy.matrix);
       }
-      this.dummy.updateMatrix();
-      this.beadsMesh.setMatrixAt(i, this.dummy.matrix);
+      this.beadsMesh.instanceMatrix.needsUpdate = true;
+      this.beadsWereVisible = true;
     }
-    this.beadsMesh.instanceMatrix.needsUpdate = true;
 
     // Update main honey-like stream + cone mesh
     const showStream = shot.streamStage === 'cone' || shot.streamStage === 'stream';

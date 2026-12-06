@@ -159,6 +159,8 @@ export class BaristaStation {
   private maxScoopBeans = 26;
   private fallingBeansMesh!: THREE.InstancedMesh;
   private fallingBeans: FallingBean[] = [];
+  private hadFallingBeans = false;
+  private hadFallingGrounds = false;
   private activeTransfer: ScoopTransfer | null = null;
   private lastCupBeanCount = 0;
 
@@ -933,15 +935,10 @@ export class BaristaStation {
     }
 
     // 4. Falling beans physics (both directions: scoop -> cup and scoop -> canister)
+    let activeBeanCount = 0;
     for (let i = 0; i < this.fallingBeans.length; i++) {
       const b = this.fallingBeans[i];
-      if (!b.active) {
-        this.dummy.position.set(0, -10, 0);
-        this.dummy.scale.setScalar(0.0001);
-        this.dummy.updateMatrix();
-        this.fallingBeansMesh.setMatrixAt(i, this.dummy.matrix);
-        continue;
-      }
+      if (!b.active) continue;
       b.vel.y -= 2.8 * dt;
       b.pos.addScaledVector(b.vel, dt);
       b.rot.x += b.rotVel.x * dt;
@@ -949,14 +946,24 @@ export class BaristaStation {
       b.rot.z += b.rotVel.z * dt;
       if (b.pos.y <= b.floorY) {
         b.active = false;
+        continue;
       }
       this.dummy.position.copy(b.pos);
       this.dummy.rotation.copy(b.rot);
       this.dummy.scale.setScalar(0.94);
       this.dummy.updateMatrix();
-      this.fallingBeansMesh.setMatrixAt(i, this.dummy.matrix);
+      this.fallingBeansMesh.setMatrixAt(activeBeanCount++, this.dummy.matrix);
     }
-    this.fallingBeansMesh.instanceMatrix.needsUpdate = true;
+    if (activeBeanCount > 0) {
+      this.fallingBeansMesh.count = activeBeanCount;
+      this.fallingBeansMesh.visible = true;
+      this.fallingBeansMesh.instanceMatrix.needsUpdate = true;
+      this.hadFallingBeans = true;
+    } else if (this.hadFallingBeans) {
+      this.fallingBeansMesh.count = 0;
+      this.fallingBeansMesh.visible = false;
+      this.hadFallingBeans = false;
+    }
 
     // 5. Physical 3D rotating grind collar synced to prep.grindSetting (1.0 -> 7.0)
     const targetCollarAngle = -((prep.grindSetting - 1) / 8) * Math.PI * 2;
@@ -980,28 +987,34 @@ export class BaristaStation {
 
     // 6. Falling espresso grounds cascade from grinder chute into portafilter basket
     const showCascade = grinding && phase === 'grind' && grindProgress < 1;
-    for (let i = 0; i < this.fallingGrounds.length; i++) {
-      const g = this.fallingGrounds[i];
-      if (!showCascade) {
-        this.dummy.position.set(0, -10, 0);
-        this.dummy.scale.setScalar(0.0001);
+    if (showCascade) {
+      this.fallingGroundsMesh.count = this.fallingGrounds.length;
+      this.fallingGroundsMesh.visible = true;
+      for (let i = 0; i < this.fallingGrounds.length; i++) {
+        const g = this.fallingGrounds[i];
+        g.y -= g.vy * dt;
+        if (g.y < 0.028) {
+          g.y = 0.088 + Math.random() * 0.008;
+          g.x = (Math.random() - 0.5) * 0.009;
+          g.z = 0.095 + (Math.random() - 0.5) * 0.009;
+        }
+        const spread = (0.096 - g.y) * 0.22;
+        this.dummy.position.set(g.x * (1 + spread * 4), g.y, g.z + (0.096 - g.y) * 0.12);
+        this.dummy.rotation.set(elapsed * 4 + i, i, 0);
+        this.dummy.scale.setScalar(g.scale);
         this.dummy.updateMatrix();
         this.fallingGroundsMesh.setMatrixAt(i, this.dummy.matrix);
-        continue;
       }
-      g.y -= g.vy * dt;
-      if (g.y < 0.028) {
-        g.y = 0.088 + Math.random() * 0.008;
-        g.x = (Math.random() - 0.5) * 0.009;
-        g.z = 0.095 + (Math.random() - 0.5) * 0.009;
-      }
-      const spread = (0.096 - g.y) * 0.22;
-      this.dummy.position.set(g.x * (1 + spread * 4), g.y, g.z + (0.096 - g.y) * 0.12);
-      this.dummy.rotation.set(elapsed * 4 + i, i, 0);
-      this.dummy.scale.setScalar(g.scale);
-      this.dummy.updateMatrix();
-      this.fallingGroundsMesh.setMatrixAt(i, this.dummy.matrix);
+      this.fallingGroundsMesh.instanceMatrix.needsUpdate = true;
+      this.hadFallingGrounds = true;
+    } else if (this.hadFallingGrounds) {
+      this.fallingGroundsMesh.count = 0;
+      this.fallingGroundsMesh.visible = false;
+      this.hadFallingGrounds = false;
     }
-    this.fallingGroundsMesh.instanceMatrix.needsUpdate = true;
+  }
+
+  hasActiveMotion(): boolean {
+    return this.activeTransfer !== null || this.hadFallingBeans || this.hadFallingGrounds;
   }
 }

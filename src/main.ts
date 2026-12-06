@@ -85,8 +85,9 @@ window.addEventListener('deviceorientation', (e) => {
 });
 
 function syncQualityButton(tier: QualityTier) {
-  btnQuality.textContent = tier === 'high' ? 'HQ' : 'LQ';
+  btnQuality.textContent = tier === 'high' ? 'HQ' : tier === 'balanced' ? 'BAL' : 'LQ';
   btnQuality.classList.toggle('low', tier === 'low');
+  document.body.classList.toggle('perf-balanced', tier !== 'high');
 }
 syncQualityButton(espressoScene.quality);
 
@@ -139,8 +140,9 @@ let scanLastY = 0;
 let doseDragStartX: number | null = null;
 
 canvas.addEventListener('pointerdown', (e) => {
+  espressoScene.requestRender(0.75);
   const mode = espressoScene.getCameraPreset();
-  if (mode === 'overview' || mode === 'result') {
+  if (mode === 'overview' || mode === 'result' || mode === 'pull') {
     scanDragging = true;
     scanLastX = e.clientX;
     scanLastY = e.clientY;
@@ -152,6 +154,25 @@ canvas.addEventListener('pointerdown', (e) => {
     doseDragStartX = e.clientX;
     canvas.setPointerCapture(e.pointerId);
   }
+});
+
+canvas.addEventListener(
+  'wheel',
+  (e) => {
+    if (phase === 'pull' && !overviewActive) {
+      e.preventDefault();
+      espressoScene.setPullZoom(espressoScene.getPullZoomTarget() - e.deltaY * 0.0025);
+      syncMacroButton?.();
+    }
+  },
+  { passive: false },
+);
+
+// Wake idle render loop on any interaction, and suspend audio when tab is hidden
+window.addEventListener('pointerdown', () => espressoScene.requestRender(0.75), { passive: true });
+window.addEventListener('input', () => espressoScene.requestRender(0.75), { passive: true });
+document.addEventListener('visibilitychange', () => {
+  sound.setBackgroundSuspended(document.hidden);
 });
 
 canvas.addEventListener('pointermove', (e) => {
@@ -184,7 +205,12 @@ canvas.addEventListener('pointerup', stopScanDrag);
 canvas.addEventListener('pointercancel', stopScanDrag);
 
 btnQuality.addEventListener('click', () => {
-  const next: QualityTier = espressoScene.quality === 'high' ? 'low' : 'high';
+  const next: QualityTier =
+    espressoScene.quality === 'balanced'
+      ? 'high'
+      : espressoScene.quality === 'high'
+        ? 'low'
+        : 'balanced';
   espressoScene.setQuality(next);
   syncQualityButton(next);
 });
@@ -217,6 +243,7 @@ function setPhase(next: GamePhase) {
   controlsLayer.classList.remove('hidden');
   scanHintEl.classList.add('hidden');
   espressoScene.setResultInspectMode(false);
+  espressoScene.invalidateShadows();
   pullAbortController?.abort();
   pullAbortController = null;
   pumpHeld = false;
@@ -679,32 +706,79 @@ function renderTampUI() {
   btnTamp.addEventListener('pointercancel', finishTamp);
 }
 
+let syncMacroButton: (() => void) | null = null;
+let lastTeleTime = '';
+let lastTeleWeight = '';
+let lastTeleFlow = '';
+
 function renderPullUI() {
   controlsLayer.innerHTML = `
     <div class="control-card compact pull-dock">
       <div class="control-header">
         <span class="control-title">Pull Shot</span>
-        <span class="control-readout">Target ${(prep.doseGrams * 2).toFixed(0)}g</span>
+        <div class="pull-header-right">
+          <button id="btn-macro" class="macro-pill" type="button" aria-label="Zoom under portafilter">MACRO</button>
+          <span class="control-readout">Target ${(prep.doseGrams * 2).toFixed(0)}g</span>
+        </div>
       </div>
+      <div class="pull-macro-hint">Hold to pull · slide up for under-basket macro</div>
       <button id="btn-pull" class="primary-btn" type="button">Hold to Pull</button>
     </div>
   `;
 
   const btnPull = document.getElementById('btn-pull') as HTMLButtonElement;
+  const btnMacro = document.getElementById('btn-macro') as HTMLButtonElement;
 
-  const startPump = (e: Event) => {
+  const updateMacroBtn = () => {
+    const z = espressoScene.getPullZoomTarget();
+    btnMacro.classList.toggle('active', z > 0.35);
+    btnMacro.textContent = z > 0.35 ? 'MACRO ON' : 'MACRO';
+  };
+  syncMacroButton = updateMacroBtn;
+  updateMacroBtn();
+
+  let pullPointerId: number | null = null;
+  let pullStartY = 0;
+  let pullStartZoom = 0;
+
+  const startPump = (e: PointerEvent) => {
     e.preventDefault();
     if (shotCompleted) return;
     sound.unlock();
+    espressoScene.requestRender(1.0);
     pumpHeld = true;
+    pullPointerId = e.pointerId;
+    pullStartY = e.clientY;
+    pullStartZoom = espressoScene.getPullZoomTarget();
+    try {
+      btnPull.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore synthetic events without active pointer
+    }
     btnPull.classList.add('pulling');
-    btnPull.textContent = 'Pulling… Release to Stop';
+    btnPull.textContent =
+      pullStartZoom > 0.35 ? 'Macro View · Slide Down to Zoom Out' : 'Pulling · Slide Up for Macro';
+  };
+
+  const movePump = (e: PointerEvent) => {
+    if (!pumpHeld || pullPointerId !== e.pointerId) return;
+    const deltaUp = pullStartY - e.clientY;
+    if (Math.abs(deltaUp) > 8) {
+      const nextZoom = Math.max(0, Math.min(1, pullStartZoom + deltaUp / 95));
+      espressoScene.setPullZoom(nextZoom);
+      updateMacroBtn();
+      btnPull.textContent =
+        nextZoom > 0.55
+          ? 'Under-Basket Macro · Release to Stop'
+          : 'Pulling · Slide Up for Macro';
+    }
   };
 
   const stopPump = (e: Event) => {
     e.preventDefault();
     if (!pumpHeld) return;
     pumpHeld = false;
+    pullPointerId = null;
     btnPull.classList.remove('pulling');
     if (shot.elapsedSec >= 2.0) {
       shotCompleted = true;
@@ -722,15 +796,40 @@ function renderPullUI() {
   pullAbortController = new AbortController();
   const { signal } = pullAbortController;
 
+  btnMacro.addEventListener(
+    'click',
+    () => {
+      sound.unlock();
+      haptic(8);
+      const next = espressoScene.getPullZoomTarget() > 0.35 ? 0 : 1;
+      espressoScene.setPullZoom(next);
+      updateMacroBtn();
+    },
+    { signal },
+  );
+
   btnPull.addEventListener('pointerdown', startPump, { signal });
+  btnPull.addEventListener('pointermove', movePump, { signal });
   window.addEventListener('pointerup', stopPump, { signal });
   window.addEventListener('pointercancel', stopPump, { signal });
 }
 
 function updateTelemetryUI() {
-  teleTime.innerHTML = `${shot.elapsedSec.toFixed(1).padStart(4, '0')}<small>s</small>`;
-  teleWeight.innerHTML = `${shot.yieldGrams.toFixed(1).padStart(4, '0')}<small>g</small>`;
-  teleFlow.innerHTML = `${shot.flowRateGps.toFixed(1)}<small>g/s</small>`;
+  const tStr = shot.elapsedSec.toFixed(1).padStart(4, '0');
+  const wStr = shot.yieldGrams.toFixed(1).padStart(4, '0');
+  const fStr = shot.flowRateGps.toFixed(1);
+  if (tStr !== lastTeleTime) {
+    lastTeleTime = tStr;
+    teleTime.innerHTML = `${tStr}<small>s</small>`;
+  }
+  if (wStr !== lastTeleWeight) {
+    lastTeleWeight = wStr;
+    teleWeight.innerHTML = `${wStr}<small>g</small>`;
+  }
+  if (fStr !== lastTeleFlow) {
+    lastTeleFlow = fStr;
+    teleFlow.innerHTML = `${fStr}<small>g/s</small>`;
+  }
   if (phase === 'pull' || phase === 'result') {
     espressoScene.updateScaleDisplay(shot.yieldGrams, shot.elapsedSec);
   }
@@ -792,17 +891,36 @@ async function boot() {
     prepVisuals.snapToPhase('dose');
     espressoScene.updateScaleDisplay(0, 0);
 
+    // Let EspressoScene sleep automatically when settled (zero GPU/CPU on static screens!)
+    espressoScene.setActivityCheck(() => {
+      if (pumpHeld || grindHeld || tampHeld || wdtCursor.active || phase === 'lockin') {
+        return true;
+      }
+      if (baristaStation.hasActiveMotion()) return true;
+      if (phase === 'pull' && (shot.flowRateGps > 0.01 || shot.streamStage !== 'idle')) {
+        return true;
+      }
+      return false;
+    });
+
     espressoScene.onFrame((dt, elapsed) => {
       updateDoseAndGrindFrame(dt);
       updateTampFrame(dt);
       baristaStation.update(phase, prep, cupBeanCount, grindHeld, grindProgress, dt, elapsed);
       prepVisuals.update(phase, prep, grindProgress, wdtCursor, tampHeld, dt);
 
+      // Refresh cached directional shadow map only while shadow-casting props are actively moving
+      if (grindHeld || tampHeld || phase === 'lockin' || baristaStation.hasActiveMotion()) {
+        espressoScene.invalidateShadows();
+      }
+
       if (phase === 'pull' || phase === 'result') {
-        stepExtraction(shot, prep, pumpHeld, dt);
-        extractionVisuals.update(shot, dt, elapsed, espressoScene.basketWetnessUniform);
-        sound.updateExtraction(shot, dt);
-        updateTelemetryUI();
+        if (phase === 'pull' || shot.flowRateGps > 0.005 || shot.streamStage !== 'idle') {
+          stepExtraction(shot, prep, pumpHeld, dt);
+          extractionVisuals.update(shot, dt, elapsed, espressoScene.basketWetnessUniform);
+          sound.updateExtraction(shot, dt);
+          updateTelemetryUI();
+        }
       }
     });
 
@@ -854,7 +972,7 @@ async function boot() {
           tampHeld = true;
           updateTampFrame(0.016);
           prepVisuals.update('tamp', prep, 1, wdtCursor, true, 0.016);
-        } else if (state === 'pull-good' || state === 'pull-mid') {
+        } else if (state === 'pull-good' || state === 'pull-mid' || state === 'pull-macro') {
           prep = createDefaultPrep();
           grindProgress = 1;
           setPhase('pull');
@@ -863,6 +981,10 @@ async function boot() {
           shot = createInitialShotState(prep);
           for (let i = 0; i < 420; i++) stepExtraction(shot, prep, true, 0.05); // 21s
           pumpHeld = true;
+          if (state === 'pull-macro') {
+            espressoScene.setPullZoom(1);
+            syncMacroButton?.();
+          }
           prepVisuals.update('pull', prep, 1, wdtCursor, false, 0.016);
           extractionVisuals.update(shot, 0.016, 21.0, espressoScene.basketWetnessUniform);
           updateTelemetryUI();

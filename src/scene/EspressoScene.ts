@@ -18,7 +18,7 @@ import {
   createWarmWoodCounterMaterial,
 } from './materials';
 
-export type QualityTier = 'high' | 'low';
+export type QualityTier = 'low' | 'balanced' | 'high';
 export type CameraPresetName = 'dose' | 'grind' | 'prep' | 'pull' | 'result' | 'overview';
 
 export interface CameraPreset {
@@ -26,6 +26,13 @@ export interface CameraPreset {
   target: THREE.Vector3;
   fov: number;
 }
+
+/** Tight low-angle macro view tucked directly under the bottomless portafilter basket */
+export const PULL_MACRO_PRESET: CameraPreset = {
+  position: new THREE.Vector3(-0.068, 0.066, 0.148),
+  target: new THREE.Vector3(0.0, 0.104, 0.0),
+  fov: 32,
+};
 
 export const CAMERA_PRESETS: Record<CameraPresetName, CameraPreset> = {
   // Left bar station: steeper 3/4 view so packed beans inside BOTH canister and ceramic dosing cup are visible + full scale LED
@@ -72,7 +79,7 @@ export function detectDefaultQuality(): QualityTier {
   const cores = nav.hardwareConcurrency ?? 4;
   const mem = nav.deviceMemory ?? 4;
   const isSmallLowEnd = /Android/i.test(nav.userAgent) && (cores <= 4 || mem <= 4);
-  return isSmallLowEnd ? 'low' : 'high';
+  return isSmallLowEnd ? 'low' : 'balanced';
 }
 
 export class EspressoScene {
@@ -97,18 +104,35 @@ export class EspressoScene {
   private scanYaw = 0;
   private scanPitch = 0;
   private scanPanX = 0;
+  private pullZoom = 0;
+  private pullZoomTarget = 0;
   private resultInspecting = false;
   private elapsed = 0;
   private lastTime = 0;
+  private lastRenderTime = 0;
+  private activeUntil = 0;
+  private sleeping = false;
+  private renderCount = 0;
   private rafId = 0;
   private onFrameCallbacks: Array<(dt: number, elapsed: number) => void> = [];
+  private activityCheck: (() => boolean) | null = null;
   private disposed = false;
   private resizeObserver: ResizeObserver | null = null;
   private lastPixelWidth = 0;
   private lastPixelHeight = 0;
   private scaleDisplayPlane: THREE.Mesh | null = null;
+  private lastScaleText = '';
+  private keyLight: THREE.DirectionalLight | null = null;
+  private groupSpot: THREE.SpotLight | null = null;
   private isIOS = /iP(hone|ad|od)/i.test(navigator.userAgent);
   private recovering = false;
+
+  // Scratch vectors reused in tick() to avoid per-frame allocations
+  private readonly _desiredPos = new THREE.Vector3();
+  private readonly _desiredTarget = new THREE.Vector3();
+  private readonly _offset = new THREE.Vector3();
+  private readonly _yAxis = new THREE.Vector3(0, 1, 0);
+  private readonly _resultCenter = new THREE.Vector3(0, 0.048, 0);
 
   // Key spatial anchors (meters, y = 0 at drip tray top)
   static readonly SCALE_TOP_Y = 0.017;
@@ -169,7 +193,6 @@ export class EspressoScene {
     this.renderer = new WebGPURenderer({
       canvas: this.canvas,
       antialias: !this.isIOS,
-      powerPreference: 'high-performance',
     });
     this.renderer.toneMapping = THREE.AgXToneMapping;
     this.renderer.toneMappingExposure = 0.94;
@@ -195,6 +218,7 @@ export class EspressoScene {
       await this.createRenderer();
       this.tangentsPrepared = false;
       this.rebuildPostProcessing();
+      this.invalidateShadows();
     } catch (err) {
       console.error('Renderer recovery failed:', err);
     } finally {
@@ -210,12 +234,21 @@ export class EspressoScene {
     } catch {
       // Non-fatal if compileAsync isn't supported by fallback backend
     }
+    this.invalidateShadows();
   }
 
   private handleVisibilityChange = (): void => {
-    if (document.visibilityState === 'visible') {
+    if (document.visibilityState === 'hidden') {
+      if (this.rafId) {
+        cancelAnimationFrame(this.rafId);
+        this.rafId = 0;
+      }
+      this.sleeping = true;
+    } else if (document.visibilityState === 'visible') {
       this.lastTime = performance.now();
+      this.lastRenderTime = 0;
       this.resize();
+      this.requestRender(0.8);
     }
   };
 
@@ -253,6 +286,9 @@ export class EspressoScene {
     keyLight.shadow.bias = -0.00045;
     keyLight.shadow.normalBias = 0.004;
     keyLight.shadow.radius = 3.2;
+    keyLight.shadow.autoUpdate = false;
+    keyLight.shadow.needsUpdate = true;
+    this.keyLight = keyLight;
     this.scene.add(keyLight);
 
     // Subtle cool café skylight fill from front-right so shadows retain rich detail
@@ -264,6 +300,7 @@ export class EspressoScene {
     const groupSpot = new THREE.SpotLight(0xffc985, 0.78, 0.44, Math.PI * 0.36, 0.72, 1.4);
     groupSpot.position.set(0.0, 0.175, -0.045);
     groupSpot.target.position.set(0.0, 0.05, 0.0);
+    this.groupSpot = groupSpot;
     this.scene.add(groupSpot);
     this.scene.add(groupSpot.target);
 
@@ -654,15 +691,19 @@ export class EspressoScene {
     frontLip.position.set(0, -0.013, 0.108);
     this.scene.add(frontLip);
 
-    // Slotted stainless drip tray grate bars (low-glare roughness + cross-rotated anisotropy)
+    // Slotted stainless drip tray grate bars (15 bars batched into 1 InstancedMesh draw call)
     const grateGroup = new THREE.Group();
     const barGeo = new RoundedBoxGeometry(0.31, 0.0028, 0.0065, 2, 0.0008);
-    for (let i = -7; i <= 7; i++) {
-      const bar = new THREE.Mesh(barGeo, grateBrushed);
-      bar.position.set(0, -0.001, 0.012 + i * 0.0115);
-      bar.receiveShadow = true;
-      grateGroup.add(bar);
+    const barInstanced = new THREE.InstancedMesh(barGeo, grateBrushed, 15);
+    barInstanced.receiveShadow = true;
+    const barMat = new THREE.Matrix4();
+    for (let idx = 0; idx < 15; idx++) {
+      const i = idx - 7;
+      barMat.makeTranslation(0, -0.001, 0.012 + i * 0.0115);
+      barInstanced.setMatrixAt(idx, barMat);
     }
+    barInstanced.instanceMatrix.needsUpdate = true;
+    grateGroup.add(barInstanced);
     const sideRailGeo = new THREE.BoxGeometry(0.012, 0.003, 0.17);
     const leftRail = new THREE.Mesh(sideRailGeo, grateBrushed);
     leftRail.position.set(-0.154, -0.001, 0.012);
@@ -938,6 +979,12 @@ export class EspressoScene {
   }
 
   updateScaleDisplay(weightGrams: number, seconds: number): void {
+    const secs = Math.min(99.9, Math.max(0, seconds)).toFixed(1).padStart(4, '0');
+    const wt = Math.min(99.9, Math.max(0, weightGrams)).toFixed(1).padStart(4, '0');
+    const key = `${secs}|${wt}`;
+    if (key === this.lastScaleText) return;
+    this.lastScaleText = key;
+
     const ctx = this.scaleDisplayCtx;
     ctx.fillStyle = '#08080a';
     ctx.fillRect(0, 0, 256, 64);
@@ -948,23 +995,68 @@ export class EspressoScene {
     // Left: timer in dim warm amber
     ctx.fillStyle = '#c89b6e';
     ctx.textAlign = 'left';
-    const secs = Math.min(99.9, Math.max(0, seconds)).toFixed(1).padStart(4, '0');
     ctx.fillText(`${secs}s`, 14, 34);
 
     // Right: weight in crisp warm white LED
     ctx.fillStyle = '#fff3e2';
     ctx.textAlign = 'right';
-    const wt = Math.min(99.9, Math.max(0, weightGrams)).toFixed(1).padStart(4, '0');
     ctx.fillText(`${wt}g`, 242, 34);
 
     this.scaleDisplayTex.needsUpdate = true;
   }
 
+  invalidateShadows(): void {
+    if (this.keyLight) {
+      this.keyLight.shadow.needsUpdate = true;
+    }
+    this.requestRender(0.35);
+  }
+
+  setActivityCheck(fn: () => boolean): void {
+    this.activityCheck = fn;
+  }
+
+  getRenderCount(): number {
+    return this.renderCount;
+  }
+
+  requestRender(holdSeconds = 0.65): void {
+    if (this.disposed) return;
+    const now = performance.now();
+    this.activeUntil = Math.max(this.activeUntil, now + holdSeconds * 1000);
+    if (this.sleeping && document.visibilityState !== 'hidden') {
+      this.sleeping = false;
+      this.lastTime = now;
+      this.startLoop();
+    }
+  }
+
+  setPullZoom(zoom: number): void {
+    const clamped = Math.max(0, Math.min(1, zoom));
+    if (Math.abs(clamped - this.pullZoomTarget) > 0.001) {
+      this.pullZoomTarget = clamped;
+      this.requestRender(0.9);
+    }
+  }
+
+  getPullZoomTarget(): number {
+    return this.pullZoomTarget;
+  }
+
   setQuality(tier: QualityTier): void {
     if (this.quality === tier) return;
     this.quality = tier;
+    if (this.keyLight) {
+      const shadowSize = tier === 'high' && !this.isIOS ? 2048 : 1024;
+      if (this.keyLight.shadow.mapSize.x !== shadowSize) {
+        this.keyLight.shadow.mapSize.set(shadowSize, shadowSize);
+        this.keyLight.shadow.map?.dispose();
+        this.keyLight.shadow.map = null;
+      }
+    }
     this.resize();
     this.rebuildPostProcessing();
+    this.invalidateShadows();
   }
 
   setCameraPreset(preset: CameraPresetName): void {
@@ -973,6 +1065,10 @@ export class EspressoScene {
       this.scanYaw = 0;
       this.scanPitch = 0;
       this.scanPanX = 0;
+      if (preset !== 'pull') {
+        this.pullZoomTarget = 0;
+      }
+      this.requestRender(1.2);
     }
   }
 
@@ -982,6 +1078,7 @@ export class EspressoScene {
 
   setResultInspectMode(inspecting: boolean): void {
     this.resultInspecting = inspecting;
+    this.requestRender(1.0);
   }
 
   addScanDelta(dx: number, dy: number): void {
@@ -990,10 +1087,15 @@ export class EspressoScene {
       this.scanPanX = Math.max(-0.26, Math.min(0.24, this.scanPanX - dx * 0.0014));
       this.scanYaw = Math.max(-0.48, Math.min(0.48, this.scanYaw - dx * 0.0022));
       this.scanPitch = Math.max(-0.14, Math.min(0.28, this.scanPitch + dy * 0.0018));
+      this.requestRender(0.9);
     } else if (this.cameraPreset === 'result') {
       // Orbit smoothly around the freshly poured espresso glass to inspect crema & layers
       this.scanYaw = this.scanYaw - dx * 0.008;
       this.scanPitch = Math.max(-0.06, Math.min(0.35, this.scanPitch + dy * 0.004));
+      this.requestRender(0.9);
+    } else if (this.cameraPreset === 'pull') {
+      // Vertical drag on canvas during pull smoothly zooms into under-basket macro view
+      this.setPullZoom(this.pullZoomTarget - dy * 0.006);
     }
   }
 
@@ -1002,16 +1104,22 @@ export class EspressoScene {
     this.scanYaw = 0;
     this.scanPitch = 0;
     this.scanPanX = 0;
+    if (preset !== 'pull') {
+      this.pullZoom = 0;
+      this.pullZoomTarget = 0;
+    }
     const p = CAMERA_PRESETS[preset];
     this.camera.position.copy(p.position);
     this.currentTarget.copy(p.target);
     this.camera.fov = p.fov;
     this.camera.updateProjectionMatrix();
     this.camera.lookAt(this.currentTarget);
+    this.requestRender(0.4);
   }
 
   setDollyEnabled(enabled: boolean): void {
     this.dollyEnabled = enabled;
+    this.requestRender(0.4);
   }
 
   onFrame(cb: (dt: number, elapsed: number) => void): void {
@@ -1032,7 +1140,8 @@ export class EspressoScene {
 
   private rebuildPostProcessing(): void {
     this.disposePostProcessing();
-    if (this.quality === 'low') {
+    // Only run the 5-level HalfFloat bloom chain on opt-in High quality; Balanced & Low render directly
+    if (this.quality !== 'high') {
       return;
     }
 
@@ -1058,8 +1167,14 @@ export class EspressoScene {
   resize(): void {
     const w = Math.max(Math.round(this.canvas.clientWidth || window.innerWidth), 1);
     const h = Math.max(Math.round(this.canvas.clientHeight || window.innerHeight), 1);
-    const maxDpr = this.quality === 'high' ? (this.isIOS ? 1.5 : 2.0) : 1.25;
-    const dpr = Math.min(window.devicePixelRatio || 1, maxDpr);
+    const maxDpr =
+      this.quality === 'high' ? (this.isIOS ? 1.5 : 2.0) : this.quality === 'balanced' ? 1.5 : 1.25;
+    const pixelBudget =
+      this.quality === 'high' ? 3_600_000 : this.quality === 'balanced' ? 2_200_000 : 1_300_000;
+    let dpr = Math.min(window.devicePixelRatio || 1, maxDpr);
+    if (w * h * dpr * dpr > pixelBudget) {
+      dpr = Math.max(1.0, Math.sqrt(pixelBudget / (w * h)));
+    }
     const pw = Math.round(w * dpr);
     const ph = Math.round(h * dpr);
     if (pw === this.lastPixelWidth && ph === this.lastPixelHeight) return;
@@ -1070,6 +1185,7 @@ export class EspressoScene {
     this.renderer.setSize(w, h, false);
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
+    this.requestRender(0.4);
   }
 
   private tangentsPrepared = false;
@@ -1103,10 +1219,28 @@ export class EspressoScene {
   }
 
   private startLoop(): void {
+    if (this.rafId) return;
     const tick = (now: number) => {
-      if (this.disposed) return;
-      this.rafId = requestAnimationFrame(tick);
-      if (this.recovering) return;
+      this.rafId = 0;
+      if (this.disposed || document.visibilityState === 'hidden') {
+        this.sleeping = true;
+        return;
+      }
+      if (this.recovering) {
+        this.rafId = requestAnimationFrame(tick);
+        return;
+      }
+
+      // Frame-rate governor: 60 FPS max during active interaction; 24 FPS on gently orbiting result card
+      const isActiveSim = this.activityCheck ? this.activityCheck() : false;
+      const isSettledResult =
+        this.cameraPreset === 'result' && !isActiveSim && now > this.activeUntil;
+      const minIntervalMs = isSettledResult ? 1000 / 24 : 1000 / 60;
+      if (this.lastRenderTime > 0 && now - this.lastRenderTime < minIntervalMs - 0.5) {
+        this.rafId = requestAnimationFrame(tick);
+        return;
+      }
+      this.lastRenderTime = now;
 
       if (!this.tangentsPrepared) {
         this.ensureAnisotropyTangents();
@@ -1122,10 +1256,22 @@ export class EspressoScene {
         this.scaleDisplayPlane.visible = this.cameraPreset !== 'prep';
       }
 
-      // Smoothly interpolate camera toward active preset + subtle breathing dolly / interactive scan
+      // Smoothly interpolate under-portafilter macro zoom during pull
+      const zoomAlpha = 1 - Math.exp(-dt * 9.5);
+      this.pullZoom += (this.pullZoomTarget - this.pullZoom) * zoomAlpha;
+      if (Math.abs(this.pullZoom - this.pullZoomTarget) < 0.001) {
+        this.pullZoom = this.pullZoomTarget;
+      }
+      if (this.groupSpot) {
+        // Gently brighten the under-group LED when zoomed in under the naked basket
+        this.groupSpot.intensity = 0.78 + this.pullZoom * 0.48;
+      }
+
+      // Smoothly interpolate camera toward active preset + subtle breathing dolly / macro zoom / interactive scan
       const preset = CAMERA_PRESETS[this.cameraPreset];
-      const desiredPos = preset.position.clone();
-      const desiredTarget = preset.target.clone();
+      const desiredPos = this._desiredPos.copy(preset.position);
+      const desiredTarget = this._desiredTarget.copy(preset.target);
+      let desiredFov = preset.fov;
 
       // Aspect-aware distance boost on narrow portrait viewports so full bar / canister+scale fit cleanly
       const aspect = Math.max(this.camera.aspect, 0.35);
@@ -1133,35 +1279,50 @@ export class EspressoScene {
 
       if (this.cameraPreset === 'overview') {
         desiredTarget.x += this.scanPanX;
-        const offset = desiredPos.clone().sub(preset.target).multiplyScalar(Math.min(1.42, portraitPullback));
-        offset.applyAxisAngle(new THREE.Vector3(0, 1, 0), this.scanYaw);
+        const offset = this._offset
+          .copy(desiredPos)
+          .sub(preset.target)
+          .multiplyScalar(Math.min(1.42, portraitPullback));
+        offset.applyAxisAngle(this._yAxis, this.scanYaw);
         offset.y = Math.max(0.08, offset.y + this.scanPitch * 0.45);
         desiredPos.copy(desiredTarget).add(offset);
       } else if (this.cameraPreset === 'dose') {
-        const offset = desiredPos.clone().sub(preset.target).multiplyScalar(Math.min(1.18, 0.92 + (portraitPullback - 1) * 0.35));
+        const offset = this._offset
+          .copy(desiredPos)
+          .sub(preset.target)
+          .multiplyScalar(Math.min(1.18, 0.92 + (portraitPullback - 1) * 0.35));
         desiredPos.copy(desiredTarget).add(offset);
       } else if (this.cameraPreset === 'result') {
         // Center the glass vertically when inspecting fullscreen, or raise it into top half above score card
         desiredTarget.y = this.resultInspecting ? 0.048 : 0.022;
-        const baseOffset = preset.position.clone().sub(new THREE.Vector3(0, 0.048, 0));
-        const orbitAngle = this.scanYaw + (this.dollyEnabled ? Math.sin(this.elapsed * 0.35) * 0.14 : 0);
-        baseOffset.applyAxisAngle(new THREE.Vector3(0, 1, 0), orbitAngle);
+        const baseOffset = this._offset.copy(preset.position).sub(this._resultCenter);
+        const orbitAngle =
+          this.scanYaw + (this.dollyEnabled ? Math.sin(this.elapsed * 0.35) * 0.14 : 0);
+        baseOffset.applyAxisAngle(this._yAxis, orbitAngle);
         baseOffset.y = Math.max(0.025, baseOffset.y + this.scanPitch * 0.18);
         desiredPos.set(
           desiredTarget.x + baseOffset.x,
           0.048 + baseOffset.y,
           desiredTarget.z + baseOffset.z,
         );
-      } else if (this.dollyEnabled && this.cameraPreset === 'pull') {
-        desiredPos.x += Math.sin(this.elapsed * 0.28) * 0.008;
-        desiredPos.y += Math.cos(this.elapsed * 0.21) * 0.003;
+      } else if (this.cameraPreset === 'pull') {
+        if (this.pullZoom > 0.001) {
+          desiredPos.lerp(PULL_MACRO_PRESET.position, this.pullZoom);
+          desiredTarget.lerp(PULL_MACRO_PRESET.target, this.pullZoom);
+          desiredFov = preset.fov + (PULL_MACRO_PRESET.fov - preset.fov) * this.pullZoom;
+        }
+        if (this.dollyEnabled && isActiveSim) {
+          const dollyScale = 1 - this.pullZoom * 0.65;
+          desiredPos.x += Math.sin(this.elapsed * 0.28) * 0.006 * dollyScale;
+          desiredPos.y += Math.cos(this.elapsed * 0.21) * 0.002 * dollyScale;
+        }
       }
 
-      const lerpAlpha = 1 - Math.exp(-dt * 4.8);
+      const lerpAlpha = 1 - Math.exp(-dt * 5.8);
       this.camera.position.lerp(desiredPos, lerpAlpha);
       this.currentTarget.lerp(desiredTarget, lerpAlpha);
-      if (Math.abs(this.camera.fov - preset.fov) > 0.05) {
-        this.camera.fov += (preset.fov - this.camera.fov) * lerpAlpha;
+      if (Math.abs(this.camera.fov - desiredFov) > 0.04) {
+        this.camera.fov += (desiredFov - this.camera.fov) * lerpAlpha;
         this.camera.updateProjectionMatrix();
       }
       this.camera.lookAt(this.currentTarget);
@@ -1181,8 +1342,25 @@ export class EspressoScene {
       } else {
         this.renderer.render(this.scene, this.camera);
       }
+      this.renderCount++;
+
+      // Settle into zero-CPU/GPU idle sleep when camera has converged and nothing is animating
+      const cameraSettled =
+        this.camera.position.distanceToSquared(desiredPos) < 1e-7 &&
+        this.currentTarget.distanceToSquared(desiredTarget) < 1e-7 &&
+        Math.abs(this.camera.fov - desiredFov) <= 0.05 &&
+        Math.abs(this.pullZoom - this.pullZoomTarget) <= 0.001;
+      const needsContinuousOrbit = this.cameraPreset === 'result' && this.dollyEnabled;
+      const stillActive = isActiveSim || now < this.activeUntil || !cameraSettled || needsContinuousOrbit;
+
+      if (stillActive) {
+        this.rafId = requestAnimationFrame(tick);
+      } else {
+        this.sleeping = true;
+      }
     };
 
+    this.sleeping = false;
     this.rafId = requestAnimationFrame(tick);
   }
 

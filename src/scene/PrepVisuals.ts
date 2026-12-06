@@ -39,6 +39,8 @@ export class PrepVisuals {
   private groundsMesh: THREE.Mesh;
   private groundsGeo: THREE.BufferGeometry;
   private basePositions: Float32Array;
+  private lastPuckKey = '';
+  private wasGroundsVisible = false;
   private groundsUniforms: ReturnType<typeof createCoffeeGroundsMaterial>;
 
   private clumpMesh: THREE.InstancedMesh;
@@ -299,59 +301,72 @@ export class PrepVisuals {
     const tiltCos = Math.cos(prep.tiltAngleRad);
     const tiltSin = Math.sin(prep.tiltAngleRad);
 
-    const posAttr = this.groundsGeo.getAttribute('position') as THREE.BufferAttribute;
-    const arr = posAttr.array as Float32Array;
-    for (let i = 0; i < arr.length; i += 3) {
-      const x = this.basePositions[i];
-      const z = this.basePositions[i + 2];
-      const rNorm = Math.min(1, Math.hypot(x, z) / 0.0294);
-      const tiltOffset = ((x * tiltCos + z * tiltSin) / 0.0282) * tiltSlope;
-
-      // Outer ring stays flush with the stainless basket wall (tiny 0.35mm bevel, no bright gap ring!)
-      if (rNorm > 0.96) {
-        arr[i + 1] = Math.max(0.0008, baseHeight - 0.00035 - tiltOffset);
-        continue;
+    // Dirty-gate the 697-vertex puck rebuild + 200-clump matrix rewrite:
+    // skip entirely when hidden or when prep parameters have not changed
+    if (!this.groundsGroup.visible) {
+      if (this.wasGroundsVisible) {
+        this.clumpMesh.count = 0;
+        this.wasGroundsVisible = false;
       }
+    } else {
+      const puckKey = `${groundFill.toFixed(3)}|${prep.doseGrams.toFixed(2)}|${prep.distribution.toFixed(3)}|${compressed.toFixed(3)}|${tiltSlope.toFixed(4)}|${prep.tiltAngleRad.toFixed(2)}`;
+      if (puckKey !== this.lastPuckKey || !this.wasGroundsVisible) {
+        this.lastPuckKey = puckKey;
+        this.wasGroundsVisible = true;
 
-      const mound = (1 - rNorm * rNorm) * moundAmp;
-      const clumps =
-        (Math.sin(x * 195 + 1.2) * Math.cos(z * 175 - 0.7) * 0.6 +
-          Math.sin((x + z) * 260) * 0.4) *
-        clumpAmp *
-        (1 - rNorm * 0.35);
+        const posAttr = this.groundsGeo.getAttribute('position') as THREE.BufferAttribute;
+        const arr = posAttr.array as Float32Array;
+        for (let i = 0; i < arr.length; i += 3) {
+          const x = this.basePositions[i];
+          const z = this.basePositions[i + 2];
+          const rNorm = Math.min(1, Math.hypot(x, z) / 0.0294);
+          const tiltOffset = ((x * tiltCos + z * tiltSin) / 0.0282) * tiltSlope;
 
-      arr[i + 1] = Math.max(0.001, baseHeight + mound + clumps - tiltOffset);
-    }
-    posAttr.needsUpdate = true;
-    this.groundsGeo.computeVertexNormals();
+          // Outer ring stays flush with the stainless basket wall (tiny 0.35mm bevel, no bright gap ring!)
+          if (rNorm > 0.96) {
+            arr[i + 1] = Math.max(0.0008, baseHeight - 0.00035 - tiltOffset);
+            continue;
+          }
 
-    // Dissolve 3D micro-clumps genuinely to zero as WDT approaches "Silky Level" (0.94+)
-    const clumpRemain =
-      (1 - THREE.MathUtils.smoothstep(prep.distribution, 0.25, 0.94)) * (1 - compressed * 0.92);
-    const visibleClumps = this.groundsGroup.visible
-      ? Math.round(this.clumps.length * groundFill * clumpRemain)
-      : 0;
-    this.clumpMesh.count = visibleClumps;
-    for (let i = 0; i < visibleClumps; i++) {
-      const c = this.clumps[i];
-      const mound = (1 - c.rNorm * c.rNorm) * moundAmp;
-      const clumps =
-        (Math.sin(c.x * 195 + 1.2) * Math.cos(c.z * 175 - 0.7) * 0.6 +
-          Math.sin((c.x + c.z) * 260) * 0.4) *
-        clumpAmp *
-        (1 - c.rNorm * 0.35);
-      const tiltOffset = ((c.x * tiltCos + c.z * tiltSin) / 0.0282) * tiltSlope;
-      const surfY = Math.max(0.001, baseHeight + mound + clumps - tiltOffset);
+          const mound = (1 - rNorm * rNorm) * moundAmp;
+          const clumps =
+            (Math.sin(x * 195 + 1.2) * Math.cos(z * 175 - 0.7) * 0.6 +
+              Math.sin((x + z) * 260) * 0.4) *
+            clumpAmp *
+            (1 - rNorm * 0.35);
 
-      this.dummy.position.set(c.x, surfY + 0.00025, c.z);
-      this.dummy.rotation.set(c.rotX, c.rotY, 0);
-      const s = c.scale * (0.18 + clumpRemain * 0.85);
-      this.dummy.scale.set(s, s * (0.25 + clumpRemain * 0.55), s);
-      this.dummy.updateMatrix();
-      this.clumpMesh.setMatrixAt(i, this.dummy.matrix);
-    }
-    if (visibleClumps > 0) {
-      this.clumpMesh.instanceMatrix.needsUpdate = true;
+          arr[i + 1] = Math.max(0.001, baseHeight + mound + clumps - tiltOffset);
+        }
+        posAttr.needsUpdate = true;
+        this.groundsGeo.computeVertexNormals();
+
+        // Dissolve 3D micro-clumps genuinely to zero as WDT approaches "Silky Level" (0.94+)
+        const clumpRemain =
+          (1 - THREE.MathUtils.smoothstep(prep.distribution, 0.25, 0.94)) * (1 - compressed * 0.92);
+        const visibleClumps = Math.round(this.clumps.length * groundFill * clumpRemain);
+        this.clumpMesh.count = visibleClumps;
+        for (let i = 0; i < visibleClumps; i++) {
+          const c = this.clumps[i];
+          const mound = (1 - c.rNorm * c.rNorm) * moundAmp;
+          const clumps =
+            (Math.sin(c.x * 195 + 1.2) * Math.cos(c.z * 175 - 0.7) * 0.6 +
+              Math.sin((c.x + c.z) * 260) * 0.4) *
+            clumpAmp *
+            (1 - c.rNorm * 0.35);
+          const tiltOffset = ((c.x * tiltCos + c.z * tiltSin) / 0.0282) * tiltSlope;
+          const surfY = Math.max(0.001, baseHeight + mound + clumps - tiltOffset);
+
+          this.dummy.position.set(c.x, surfY + 0.00025, c.z);
+          this.dummy.rotation.set(c.rotX, c.rotY, 0);
+          const s = c.scale * (0.18 + clumpRemain * 0.85);
+          this.dummy.scale.set(s, s * (0.25 + clumpRemain * 0.55), s);
+          this.dummy.updateMatrix();
+          this.clumpMesh.setMatrixAt(i, this.dummy.matrix);
+        }
+        if (visibleClumps > 0) {
+          this.clumpMesh.instanceMatrix.needsUpdate = true;
+        }
+      }
     }
 
     // Subminimal Flick WDT pen animation + flick-out needle deployment
