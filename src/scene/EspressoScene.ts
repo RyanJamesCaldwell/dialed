@@ -1,8 +1,9 @@
 import * as THREE from 'three';
 import { WebGPURenderer, PostProcessing } from 'three/webgpu';
-import { pass, float } from 'three/tsl';
+import { pass, float, vec4 } from 'three/tsl';
 import { bloom } from 'three/examples/jsm/tsl/display/BloomNode.js';
 import { RGBELoader } from 'three/examples/jsm/loaders/RGBELoader.js';
+import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js';
 import {
   createAnodizedBlackMaterial,
   createBrushedSteelMaterial,
@@ -11,6 +12,7 @@ import {
   createEspressoGlassMaterial,
   createMatteBlackBodyMaterial,
   createPerforatedBasketMaterial,
+  createRectContactShadowMaterial,
   createSiliconeMatMaterial,
   createWalnutMaterial,
   createWarmWoodCounterMaterial,
@@ -26,17 +28,17 @@ export interface CameraPreset {
 }
 
 export const CAMERA_PRESETS: Record<CameraPresetName, CameraPreset> = {
-  // Left bar station: full airtight bean canister, animated scoop, and dosing cup + full prep scale LED above UI
+  // Left bar station: steeper 3/4 view so packed beans inside BOTH canister and ceramic dosing cup are visible + full scale LED
   dose: {
-    position: new THREE.Vector3(-0.395, 0.195, 0.56),
-    target: new THREE.Vector3(-0.395, 0.022, 0.035),
+    position: new THREE.Vector3(-0.425, 0.285, 0.585),
+    target: new THREE.Vector3(-0.418, 0.024, 0.032),
     fov: 38,
   },
-  // Center-left station: single-dose grinder collar + chute + empty/filling portafilter on fork
+  // Center-left station: full single-dose grinder hopper + rotating collar + spout + filling portafilter
   grind: {
-    position: new THREE.Vector3(-0.35, 0.165, 0.315),
-    target: new THREE.Vector3(-0.245, 0.068, 0.018),
-    fov: 36,
+    position: new THREE.Vector3(-0.365, 0.215, 0.405),
+    target: new THREE.Vector3(-0.245, 0.095, 0.005),
+    fov: 38,
   },
   // Tight overhead three-quarter onto open portafilter resting on silicone tamping mat (WDT & Tamp)
   prep: {
@@ -53,15 +55,15 @@ export const CAMERA_PRESETS: Record<CameraPresetName, CameraPreset> = {
   },
   // Post-shot hero view: frames the freshly poured espresso glass & swirling crema in the upper half above the score card
   result: {
-    position: new THREE.Vector3(-0.088, 0.128, 0.196),
+    position: new THREE.Vector3(-0.098, 0.145, 0.232),
     target: new THREE.Vector3(0.0, 0.024, 0.0),
-    fov: 33,
+    fov: 34,
   },
   // Wide scannable workstation overview: canister, prep scale, grinder, tamping mat, full E61 machine & knock box
   overview: {
-    position: new THREE.Vector3(-0.14, 0.32, 1.04),
-    target: new THREE.Vector3(-0.1, 0.105, -0.04),
-    fov: 42,
+    position: new THREE.Vector3(-0.12, 0.36, 1.18),
+    target: new THREE.Vector3(-0.1, 0.11, -0.04),
+    fov: 44,
   },
 };
 
@@ -101,6 +103,12 @@ export class EspressoScene {
   private rafId = 0;
   private onFrameCallbacks: Array<(dt: number, elapsed: number) => void> = [];
   private disposed = false;
+  private resizeObserver: ResizeObserver | null = null;
+  private lastPixelWidth = 0;
+  private lastPixelHeight = 0;
+  private scaleDisplayPlane: THREE.Mesh | null = null;
+  private isIOS = /iP(hone|ad|od)/i.test(navigator.userAgent);
+  private recovering = false;
 
   // Key spatial anchors (meters, y = 0 at drip tray top)
   static readonly SCALE_TOP_Y = 0.017;
@@ -131,19 +139,7 @@ export class EspressoScene {
 
   async init(onProgress?: (pct: number, label: string) => void): Promise<void> {
     onProgress?.(20, 'Initializing renderer…');
-
-    this.renderer = new WebGPURenderer({
-      canvas: this.canvas,
-      antialias: true,
-      powerPreference: 'high-performance',
-    });
-    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 0.84;
-    this.renderer.shadowMap.enabled = true;
-    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-
-    await this.renderer.init();
-    this.resize();
+    await this.createRenderer();
 
     onProgress?.(45, 'Loading café lighting…');
     await this.loadEnvironment();
@@ -158,11 +154,70 @@ export class EspressoScene {
     onProgress?.(92, 'Configuring optics…');
     this.rebuildPostProcessing();
 
+    if (typeof ResizeObserver !== 'undefined') {
+      this.resizeObserver = new ResizeObserver(() => this.resize());
+      this.resizeObserver.observe(this.canvas);
+    }
     window.addEventListener('resize', this.handleResize);
+    document.addEventListener('visibilitychange', this.handleVisibilityChange);
     this.lastTime = performance.now();
     this.startLoop();
     onProgress?.(100, 'Ready');
   }
+
+  private async createRenderer(): Promise<void> {
+    this.renderer = new WebGPURenderer({
+      canvas: this.canvas,
+      antialias: !this.isIOS,
+      powerPreference: 'high-performance',
+    });
+    this.renderer.toneMapping = THREE.AgXToneMapping;
+    this.renderer.toneMappingExposure = 0.94;
+    this.renderer.shadowMap.enabled = true;
+    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.onDeviceLost = () => {
+      this.recoverFromDeviceLoss();
+    };
+
+    await this.renderer.init();
+    this.lastPixelWidth = 0;
+    this.lastPixelHeight = 0;
+    this.resize();
+  }
+
+  private async recoverFromDeviceLoss(): Promise<void> {
+    if (this.disposed || this.recovering) return;
+    this.recovering = true;
+    console.warn('WebGPU device lost — recreating renderer…');
+    try {
+      this.disposePostProcessing();
+      this.renderer?.dispose();
+      await this.createRenderer();
+      this.tangentsPrepared = false;
+      this.rebuildPostProcessing();
+    } catch (err) {
+      console.error('Renderer recovery failed:', err);
+    } finally {
+      this.recovering = false;
+    }
+  }
+
+  async precompilePresets(): Promise<void> {
+    this.ensureAnisotropyTangents();
+    this.tangentsPrepared = true;
+    try {
+      await this.renderer.compileAsync(this.scene, this.camera);
+    } catch {
+      // Non-fatal if compileAsync isn't supported by fallback backend
+    }
+  }
+
+  private handleVisibilityChange = (): void => {
+    if (document.visibilityState === 'visible') {
+      this.lastTime = performance.now();
+      this.resize();
+    }
+  };
 
   private async loadEnvironment(): Promise<void> {
     const loader = new RGBELoader();
@@ -182,36 +237,43 @@ export class EspressoScene {
   }
 
   private setupLights(): void {
-    // Soft warm café key light from upper front-left covering the entire barista bench
-    const keyLight = new THREE.DirectionalLight(0xffe1bd, 2.05);
-    keyLight.position.set(-0.42, 0.44, 0.32);
+    // Soft warm café key light from upper front-left covering the entire barista bench + wall shelf
+    const keyLight = new THREE.DirectionalLight(0xffe2be, 2.15);
+    keyLight.position.set(-0.46, 0.56, 0.36);
     keyLight.castShadow = true;
-    keyLight.shadow.mapSize.set(1024, 1024);
+    const shadowSize = this.quality === 'high' && !this.isIOS ? 2048 : 1024;
+    keyLight.shadow.mapSize.set(shadowSize, shadowSize);
     keyLight.shadow.camera.near = 0.05;
-    keyLight.shadow.camera.far = 1.6;
-    const d = 0.42;
+    keyLight.shadow.camera.far = 2.1;
+    const d = 0.72;
     keyLight.shadow.camera.left = -d;
     keyLight.shadow.camera.right = d;
     keyLight.shadow.camera.top = d;
     keyLight.shadow.camera.bottom = -d;
-    keyLight.shadow.bias = -0.0005;
-    keyLight.shadow.radius = 3.0;
+    keyLight.shadow.bias = -0.00045;
+    keyLight.shadow.normalBias = 0.004;
+    keyLight.shadow.radius = 3.2;
     this.scene.add(keyLight);
 
+    // Subtle cool café skylight fill from front-right so shadows retain rich detail
+    const coolFill = new THREE.DirectionalLight(0xc9d9f0, 0.35);
+    coolFill.position.set(0.45, 0.3, 0.42);
+    this.scene.add(coolFill);
+
     // Warm barista under-group LED illuminating the naked basket, stream, and crema
-    const groupSpot = new THREE.SpotLight(0xffc985, 0.72, 0.42, Math.PI * 0.36, 0.72, 1.4);
+    const groupSpot = new THREE.SpotLight(0xffc985, 0.78, 0.44, Math.PI * 0.36, 0.72, 1.4);
     groupSpot.position.set(0.0, 0.175, -0.045);
     groupSpot.target.position.set(0.0, 0.05, 0.0);
     this.scene.add(groupSpot);
     this.scene.add(groupSpot.target);
 
     // Warm copper/amber rim light from right-back to carve metallic silhouettes
-    const rimLight = new THREE.DirectionalLight(0xffcf9a, 0.65);
-    rimLight.position.set(0.28, 0.18, -0.22);
+    const rimLight = new THREE.DirectionalLight(0xffcf9a, 0.58);
+    rimLight.position.set(0.32, 0.24, -0.24);
     this.scene.add(rimLight);
 
     // Soft warm café under-shelf cove light washing the backsplash and espresso machine top
-    const shelfGlow = new THREE.PointLight(0xffb974, 0.55, 1.8, 1.6);
+    const shelfGlow = new THREE.PointLight(0xffb974, 0.6, 2.0, 1.5);
     shelfGlow.position.set(-0.08, 0.42, -0.24);
     this.scene.add(shelfGlow);
   }
@@ -291,14 +353,29 @@ export class EspressoScene {
   }
 
   private buildMachineAndTray(): void {
-    const darkBrushed = createBrushedSteelMaterial({ tint: 0x3b3835, baseRoughness: 0.34 });
-    const brushed = createBrushedSteelMaterial({ tint: 0xa8a49e, baseRoughness: 0.24 });
+    const darkBrushed = createBrushedSteelMaterial({
+      tint: 0x3b3835,
+      baseRoughness: 0.36,
+      anisotropy: 0,
+    });
+    const brushed = createBrushedSteelMaterial({
+      tint: 0xa8a49e,
+      baseRoughness: 0.28,
+      anisotropy: 0,
+    });
+    const grateBrushed = createBrushedSteelMaterial({
+      tint: 0x8f8c86,
+      baseRoughness: 0.38,
+      anisotropy: 0,
+      envMapIntensity: 0.65,
+    });
     const chrome = createChromeMaterial();
     const darkMetal = createAnodizedBlackMaterial();
     const matteBlack = createMatteBlackBodyMaterial();
     const wood = createWarmWoodCounterMaterial();
     const walnut = createWalnutMaterial();
     const silicone = createSiliconeMatMaterial();
+    const rectShadow = createRectContactShadowMaterial(0.58);
     const creamCeramic = new THREE.MeshPhysicalMaterial({
       color: 0xe5ddd0,
       roughness: 0.22,
@@ -319,9 +396,16 @@ export class EspressoScene {
       roughness: 0.28,
     });
 
-    // Wide walnut café bar counter spanning canister, grinder, tamping mat, espresso machine, and knock box
-    const counter = new THREE.Mesh(new THREE.BoxGeometry(1.85, 0.045, 0.84), wood);
-    counter.position.set(-0.1, -0.0475, 0.04);
+    const addRectShadow = (x: number, z: number, w: number, d: number, y = -0.0247) => {
+      const s = new THREE.Mesh(new THREE.PlaneGeometry(w, d), rectShadow);
+      s.rotation.x = -Math.PI / 2;
+      s.position.set(x, y, z);
+      this.scene.add(s);
+    };
+
+    // Wide walnut café bar counter with beveled front edge
+    const counter = new THREE.Mesh(new RoundedBoxGeometry(1.95, 0.045, 0.84, 3, 0.004), wood);
+    counter.position.set(-0.12, -0.0475, 0.04);
     counter.receiveShadow = true;
     this.scene.add(counter);
 
@@ -384,26 +468,35 @@ export class EspressoScene {
     coffeeBag.rotation.y = -0.18;
     this.scene.add(jar1, jar1Lid, jar2, jar2Lid, coffeeBag);
 
-    // Matte charcoal silicone barista tamping mat in front of the drip tray
-    const tampMat = new THREE.Mesh(new THREE.BoxGeometry(0.165, 0.005, 0.12), silicone);
-    tampMat.position.set(0.0, -0.0225, 0.142);
+    // Matte charcoal silicone barista tamping mat with soft beveled edges + contact shadow
+    addRectShadow(0.0, 0.142, 0.185, 0.14);
+    const tampMat = new THREE.Mesh(new RoundedBoxGeometry(0.165, 0.006, 0.12, 3, 0.002), silicone);
+    tampMat.position.set(0.0, -0.022, 0.142);
     tampMat.receiveShadow = true;
     this.scene.add(tampMat);
 
     // Raised lip around tamping mat
-    const matRim = new THREE.Mesh(new THREE.BoxGeometry(0.169, 0.003, 0.005), silicone);
-    matRim.position.set(0.0, -0.0195, 0.201);
+    const matRim = new THREE.Mesh(new RoundedBoxGeometry(0.167, 0.0035, 0.005, 2, 0.001), silicone);
+    matRim.position.set(0.0, -0.019, 0.20);
     this.scene.add(matRim);
 
-    // Full deep dual-boiler E61 espresso machine chassis
-    const machineBody = new THREE.Mesh(new THREE.BoxGeometry(0.33, 0.34, 0.34), darkBrushed);
+    // Full deep dual-boiler E61 espresso machine chassis with chamfered edges + contact shadow
+    addRectShadow(0, -0.15, 0.39, 0.56);
+    const machineBody = new THREE.Mesh(new RoundedBoxGeometry(0.33, 0.34, 0.34, 3, 0.005), darkBrushed);
     machineBody.position.set(0, 0.145, -0.238);
     machineBody.castShadow = true;
     machineBody.receiveShadow = true;
     this.scene.add(machineBody);
 
+    // Subtle horizontal brushed-chrome panel seam & brass badge strip across machine front
+    const frontSeam = new THREE.Mesh(new THREE.BoxGeometry(0.312, 0.0025, 0.003), darkMetal);
+    frontSeam.position.set(0, 0.214, -0.067);
+    const frontBadge = new THREE.Mesh(new RoundedBoxGeometry(0.056, 0.011, 0.003, 2, 0.001), warmBrass);
+    frontBadge.position.set(0, 0.296, 0.01);
+    this.scene.add(frontSeam, frontBadge);
+
     // Recessed brushed chrome side cheeks + top cup-warmer gallery rail
-    const trimGeo = new THREE.BoxGeometry(0.008, 0.342, 0.344);
+    const trimGeo = new RoundedBoxGeometry(0.009, 0.342, 0.344, 2, 0.002);
     const leftTrim = new THREE.Mesh(trimGeo, chrome);
     leftTrim.position.set(-0.164, 0.145, -0.238);
     const rightTrim = leftTrim.clone();
@@ -411,14 +504,14 @@ export class EspressoScene {
     this.scene.add(leftTrim, rightTrim);
 
     // Brushed stainless cup warmer tray on top of machine
-    const cupTray = new THREE.Mesh(new THREE.BoxGeometry(0.31, 0.006, 0.31), brushed);
+    const cupTray = new THREE.Mesh(new RoundedBoxGeometry(0.31, 0.006, 0.31, 2, 0.0015), brushed);
     cupTray.position.set(0, 0.318, -0.235);
     cupTray.receiveShadow = true;
     this.scene.add(cupTray);
 
-    // Chrome cup-warmer guard rails (left, right, back)
+    // 24-segment chrome cup-warmer guard rails (smooth reflections, no grazing spikes)
     const railMat = chrome;
-    const railPostGeo = new THREE.CylinderGeometry(0.0035, 0.0035, 0.028, 12);
+    const railPostGeo = new THREE.CylinderGeometry(0.0036, 0.0036, 0.028, 24);
     for (const [px, pz] of [
       [-0.145, -0.09],
       [0.145, -0.09],
@@ -429,10 +522,10 @@ export class EspressoScene {
       post.position.set(px, 0.334, pz);
       this.scene.add(post);
     }
-    const backRailBar = new THREE.Mesh(new THREE.CylinderGeometry(0.0035, 0.0035, 0.295, 12), railMat);
+    const backRailBar = new THREE.Mesh(new THREE.CylinderGeometry(0.0036, 0.0036, 0.295, 24), railMat);
     backRailBar.rotation.z = Math.PI / 2;
     backRailBar.position.set(0, 0.346, -0.38);
-    const leftRailBar = new THREE.Mesh(new THREE.CylinderGeometry(0.0035, 0.0035, 0.295, 12), railMat);
+    const leftRailBar = new THREE.Mesh(new THREE.CylinderGeometry(0.0036, 0.0036, 0.295, 24), railMat);
     leftRailBar.rotation.x = Math.PI / 2;
     leftRailBar.position.set(-0.145, 0.346, -0.235);
     const rightRailBar = leftRailBar.clone();
@@ -440,7 +533,7 @@ export class EspressoScene {
     this.scene.add(backRailBar, leftRailBar, rightRailBar);
 
     // 3 ceramic demitasse espresso cups warming upside-down on the machine top deck
-    const demiGeo = new THREE.CylinderGeometry(0.025, 0.029, 0.048, 24);
+    const demiGeo = new THREE.CylinderGeometry(0.025, 0.029, 0.048, 28);
     for (const [cx, cz, mat] of [
       [-0.085, -0.22, creamCeramic],
       [-0.015, -0.25, creamCeramic],
@@ -452,8 +545,8 @@ export class EspressoScene {
       this.scene.add(demi);
     }
 
-    // Upper machine overhang housing
-    const upperBox = new THREE.Mesh(new THREE.BoxGeometry(0.33, 0.1, 0.155), darkBrushed);
+    // Upper machine overhang housing with chamfered edges
+    const upperBox = new THREE.Mesh(new RoundedBoxGeometry(0.33, 0.1, 0.155, 3, 0.004), darkBrushed);
     upperBox.position.set(0, 0.265, -0.068);
     upperBox.castShadow = true;
     this.scene.add(upperBox);
@@ -466,14 +559,27 @@ export class EspressoScene {
     ledStrip.position.set(0, 0.214, -0.048);
     this.scene.add(ledStrip);
 
-    // Articulated stainless steam wand (left) + walnut steam valve knob
-    const steamKnobBase = new THREE.Mesh(new THREE.CylinderGeometry(0.012, 0.014, 0.018, 20), chrome);
+    // Articulated stainless steam wand (left) + turned walnut steam valve knob with brass cap
+    const knobPts = [
+      new THREE.Vector2(0.012, 0.0),
+      new THREE.Vector2(0.017, 0.003),
+      new THREE.Vector2(0.021, 0.009),
+      new THREE.Vector2(0.0215, 0.015),
+      new THREE.Vector2(0.019, 0.019),
+      new THREE.Vector2(0.009, 0.02),
+    ];
+    const knobGeo = new THREE.LatheGeometry(knobPts, 32);
+    knobGeo.rotateX(Math.PI / 2);
+
+    const steamKnobBase = new THREE.Mesh(new THREE.CylinderGeometry(0.012, 0.014, 0.018, 24), chrome);
     steamKnobBase.rotation.x = Math.PI / 2;
-    steamKnobBase.position.set(-0.125, 0.255, 0.014);
-    const steamKnob = new THREE.Mesh(new THREE.CylinderGeometry(0.021, 0.019, 0.016, 24), walnut);
-    steamKnob.rotation.x = Math.PI / 2;
-    steamKnob.position.set(-0.125, 0.255, 0.026);
-    const steamJoint = new THREE.Mesh(new THREE.SphereGeometry(0.011, 16, 14), chrome);
+    steamKnobBase.position.set(-0.125, 0.255, 0.012);
+    const steamKnob = new THREE.Mesh(knobGeo, walnut);
+    steamKnob.position.set(-0.125, 0.255, 0.019);
+    const steamCap = new THREE.Mesh(new THREE.CylinderGeometry(0.0085, 0.0085, 0.003, 24), warmBrass);
+    steamCap.rotation.x = Math.PI / 2;
+    steamCap.position.set(-0.125, 0.255, 0.039);
+    const steamJoint = new THREE.Mesh(new THREE.SphereGeometry(0.011, 20, 16), chrome);
     steamJoint.position.set(-0.125, 0.185, -0.055);
     const steamCurve = new THREE.CatmullRomCurve3([
       new THREE.Vector3(-0.125, 0.185, -0.055),
@@ -481,80 +587,84 @@ export class EspressoScene {
       new THREE.Vector3(-0.128, 0.068, 0.012),
       new THREE.Vector3(-0.124, 0.036, 0.025),
     ]);
-    const steamPipe = new THREE.Mesh(new THREE.TubeGeometry(steamCurve, 24, 0.0046, 12, false), chrome);
+    const steamPipe = new THREE.Mesh(new THREE.TubeGeometry(steamCurve, 28, 0.0046, 16, false), chrome);
     steamPipe.castShadow = true;
-    const steamSleeve = new THREE.Mesh(new THREE.CylinderGeometry(0.0062, 0.0062, 0.034, 14), matteBlack);
+    const steamSleeve = new THREE.Mesh(new THREE.CylinderGeometry(0.0062, 0.0062, 0.034, 18), matteBlack);
     steamSleeve.position.set(-0.13, 0.115, -0.02);
     steamSleeve.rotation.x = 0.42;
-    this.scene.add(steamKnobBase, steamKnob, steamJoint, steamPipe, steamSleeve);
+    this.scene.add(steamKnobBase, steamKnob, steamCap, steamJoint, steamPipe, steamSleeve);
 
     // Hot-water tap (right) + matching walnut valve knob
     const waterKnobBase = steamKnobBase.clone();
     waterKnobBase.position.x = 0.125;
     const waterKnob = steamKnob.clone();
     waterKnob.position.x = 0.125;
+    const waterCap = steamCap.clone();
+    waterCap.position.x = 0.125;
     const waterCurve = new THREE.CatmullRomCurve3([
       new THREE.Vector3(0.125, 0.185, -0.055),
       new THREE.Vector3(0.125, 0.135, -0.02),
       new THREE.Vector3(0.125, 0.095, -0.005),
     ]);
-    const waterSpout = new THREE.Mesh(new THREE.TubeGeometry(waterCurve, 16, 0.0044, 12, false), chrome);
-    const waterTip = new THREE.Mesh(new THREE.CylinderGeometry(0.0065, 0.0058, 0.016, 16), chrome);
+    const waterSpout = new THREE.Mesh(new THREE.TubeGeometry(waterCurve, 20, 0.0044, 16, false), chrome);
+    const waterTip = new THREE.Mesh(new THREE.CylinderGeometry(0.0065, 0.0058, 0.016, 20), chrome);
     waterTip.position.set(0.125, 0.088, -0.005);
-    this.scene.add(waterKnobBase, waterKnob, waterSpout, waterTip);
+    this.scene.add(waterKnobBase, waterKnob, waterCap, waterSpout, waterTip);
 
-    // Matte-black barista knock box on the right side of the espresso machine
+    // Matte-black barista knock box with beveled body + contact shadow
+    addRectShadow(0.255, 0.02, 0.155, 0.168);
     const knockBox = new THREE.Group();
     knockBox.position.set(0.255, -0.025, 0.02);
-    const kbBody = new THREE.Mesh(new THREE.BoxGeometry(0.118, 0.095, 0.132), matteBlack);
+    const kbBody = new THREE.Mesh(new RoundedBoxGeometry(0.118, 0.095, 0.132, 3, 0.006), matteBlack);
     kbBody.position.y = 0.0475;
     kbBody.castShadow = true;
     kbBody.receiveShadow = true;
     knockBox.add(kbBody);
     const kbInterior = new THREE.Mesh(
-      new THREE.BoxGeometry(0.104, 0.012, 0.118),
+      new THREE.BoxGeometry(0.102, 0.012, 0.114),
       new THREE.MeshStandardMaterial({ color: 0x160f0b, roughness: 0.96 }),
     );
     kbInterior.position.y = 0.09;
     knockBox.add(kbInterior);
-    const kbBar = new THREE.Mesh(new THREE.CylinderGeometry(0.009, 0.009, 0.114, 16), silicone);
+    const kbBar = new THREE.Mesh(new THREE.CylinderGeometry(0.009, 0.009, 0.114, 20), silicone);
     kbBar.rotation.z = Math.PI / 2;
     kbBar.position.set(0, 0.088, 0.0);
     knockBox.add(kbBar);
     this.scene.add(knockBox);
 
-    // Folded charcoal barista microfiber towel beside the knock box
+    // Folded charcoal barista microfiber towel with soft rounded edges + contact shadow
+    addRectShadow(0.255, 0.185, 0.12, 0.17);
     const towel = new THREE.Mesh(
-      new THREE.BoxGeometry(0.095, 0.012, 0.145),
-      new THREE.MeshStandardMaterial({ color: 0x262422, roughness: 0.95, metalness: 0.0 }),
+      new RoundedBoxGeometry(0.095, 0.014, 0.145, 3, 0.005),
+      new THREE.MeshStandardMaterial({ color: 0x262422, roughness: 0.96, metalness: 0.0 }),
     );
-    towel.position.set(0.255, -0.019, 0.185);
+    towel.position.set(0.255, -0.018, 0.185);
     towel.rotation.y = 0.08;
     towel.receiveShadow = true;
     this.scene.add(towel);
 
-    // Dark recessed drip tray basin
-    const basin = new THREE.Mesh(new THREE.BoxGeometry(0.33, 0.025, 0.18), darkMetal);
+    // Dark recessed drip tray basin with chamfered front lip
+    const basin = new THREE.Mesh(new RoundedBoxGeometry(0.33, 0.025, 0.18, 2, 0.003), darkMetal);
     basin.position.set(0, -0.014, 0.016);
     basin.receiveShadow = true;
     this.scene.add(basin);
 
     // Front lip of stainless drip tray
-    const frontLip = new THREE.Mesh(new THREE.BoxGeometry(0.335, 0.027, 0.008), brushed);
+    const frontLip = new THREE.Mesh(new RoundedBoxGeometry(0.335, 0.027, 0.009, 2, 0.002), grateBrushed);
     frontLip.position.set(0, -0.013, 0.108);
     this.scene.add(frontLip);
 
-    // Slotted stainless drip tray grate bars
+    // Slotted stainless drip tray grate bars (low-glare roughness + cross-rotated anisotropy)
     const grateGroup = new THREE.Group();
-    const barGeo = new THREE.BoxGeometry(0.31, 0.0025, 0.0065);
+    const barGeo = new RoundedBoxGeometry(0.31, 0.0028, 0.0065, 2, 0.0008);
     for (let i = -7; i <= 7; i++) {
-      const bar = new THREE.Mesh(barGeo, brushed);
+      const bar = new THREE.Mesh(barGeo, grateBrushed);
       bar.position.set(0, -0.001, 0.012 + i * 0.0115);
       bar.receiveShadow = true;
       grateGroup.add(bar);
     }
     const sideRailGeo = new THREE.BoxGeometry(0.012, 0.003, 0.17);
-    const leftRail = new THREE.Mesh(sideRailGeo, brushed);
+    const leftRail = new THREE.Mesh(sideRailGeo, grateBrushed);
     leftRail.position.set(-0.154, -0.001, 0.012);
     const rightRail = leftRail.clone();
     rightRail.position.x = 0.154;
@@ -640,7 +750,12 @@ export class EspressoScene {
   }
 
   private buildPortafilter(): void {
-    const brushed = createBrushedSteelMaterial({ tint: 0xd8d6d2, baseRoughness: 0.2 });
+    const basketSteel = createBrushedSteelMaterial({
+      tint: 0xc8c6c2,
+      baseRoughness: 0.36,
+      anisotropy: 0,
+      envMapIntensity: 0.55,
+    });
     const chrome = createChromeMaterial();
     const walnut = createWalnutMaterial();
     const { material: basketBottomMat, wetness } = createPerforatedBasketMaterial();
@@ -684,7 +799,7 @@ export class EspressoScene {
       new THREE.Vector2(0.0286, bY + 0.018),
       new THREE.Vector2(0.0258, bY + 0.0015),
     ];
-    const basketWall = new THREE.Mesh(new THREE.LatheGeometry(basketPts, 64), brushed);
+    const basketWall = new THREE.Mesh(new THREE.LatheGeometry(basketPts, 64), basketSteel);
     basketWall.castShadow = true;
     this.portafilterGroup.add(basketWall);
 
@@ -751,9 +866,16 @@ export class EspressoScene {
     const scaleMat = createAnodizedBlackMaterial();
     const glassMat = createEspressoGlassMaterial();
     const contactShadowMat = createContactShadowMaterial();
+    const scaleShadowMat = createRectContactShadowMaterial(0.55);
 
-    // Minimalist Acaia-style digital espresso scale sitting on drip tray
-    const scaleBody = new THREE.Mesh(new THREE.BoxGeometry(0.108, 0.015, 0.108), scaleMat);
+    // Contact shadow under the espresso scale on the drip tray
+    const scaleShadow = new THREE.Mesh(new THREE.PlaneGeometry(0.132, 0.132), scaleShadowMat);
+    scaleShadow.rotation.x = -Math.PI / 2;
+    scaleShadow.position.set(0, 0.0005, 0.008);
+    this.scene.add(scaleShadow);
+
+    // Minimalist Acaia-style digital espresso scale with rounded chamfered chassis
+    const scaleBody = new THREE.Mesh(new RoundedBoxGeometry(0.108, 0.015, 0.108, 3, 0.003), scaleMat);
     scaleBody.position.set(0, 0.0075, 0.008);
     scaleBody.castShadow = true;
     scaleBody.receiveShadow = true;
@@ -761,7 +883,7 @@ export class EspressoScene {
 
     // Matte rubber heat pad on top of scale
     const heatPad = new THREE.Mesh(
-      new THREE.BoxGeometry(0.094, 0.002, 0.094),
+      new RoundedBoxGeometry(0.094, 0.0024, 0.094, 2, 0.001),
       new THREE.MeshStandardMaterial({
         color: 0x0d0d0f,
         roughness: 0.94,
@@ -773,12 +895,13 @@ export class EspressoScene {
     heatPad.receiveShadow = true;
     this.scene.add(heatPad);
 
-    // Glowing recessed LED display strip on the front bezel of the scale
+    // Glowing recessed LED display strip on the front bezel of the scale (hidden during WDT/Tamp prep view)
     const displayPlane = new THREE.Mesh(
       new THREE.PlaneGeometry(0.074, 0.012),
       new THREE.MeshBasicMaterial({ map: this.scaleDisplayTex, transparent: true }),
     );
     displayPlane.position.set(0, 0.008, 0.0626);
+    this.scaleDisplayPlane = displayPlane;
     this.scene.add(displayPlane);
 
     // Contact shadow disc directly under the glass base
@@ -804,8 +927,10 @@ export class EspressoScene {
     ];
     const cupGeo = new THREE.LatheGeometry(cupPts, 64);
     const cupMesh = new THREE.Mesh(cupGeo, glassMat);
-    cupMesh.castShadow = true;
-    cupMesh.receiveShadow = true;
+    cupMesh.position.y = 0.0008;
+    cupMesh.renderOrder = 10;
+    cupMesh.castShadow = false;
+    cupMesh.receiveShadow = false;
 
     this.cupGroup.position.set(0, EspressoScene.CUP_BASE_Y, 0);
     this.cupGroup.add(cupMesh);
@@ -893,9 +1018,21 @@ export class EspressoScene {
     this.onFrameCallbacks.push(cb);
   }
 
-  private rebuildPostProcessing(): void {
-    if (this.quality === 'low') {
+  private disposePostProcessing(): void {
+    if (this.postProcessing) {
+      const pp = this.postProcessing as unknown as { dispose?: () => void };
+      try {
+        pp.dispose?.();
+      } catch {
+        // Ignore disposal errors
+      }
       this.postProcessing = null;
+    }
+  }
+
+  private rebuildPostProcessing(): void {
+    this.disposePostProcessing();
+    if (this.quality === 'low') {
       return;
     }
 
@@ -903,9 +1040,10 @@ export class EspressoScene {
       const pp = new PostProcessing(this.renderer);
       const scenePass = pass(this.scene, this.camera);
       const sceneColor = scenePass.getTextureNode('output');
-      // Subtle specular bloom ONLY on true specular pinpoints (never blows out rims or crema)
-      const bloomNode = bloom(sceneColor, 0.08, 0.28, 1.35);
-      pp.outputNode = sceneColor.add(bloomNode.mul(float(1.0)));
+      // Clamp HalfFloat RGB before bloom to eliminate Inf/NaN fireflies that can flash iOS WebGPU black!
+      const safeRgb = sceneColor.rgb.max(0.0).min(48.0);
+      const bloomNode = bloom(vec4(safeRgb, float(1.0)), 0.07, 0.28, 1.38);
+      pp.outputNode = vec4(safeRgb.add(bloomNode.rgb), float(1.0));
       this.postProcessing = pp;
     } catch (err) {
       console.warn('PostProcessing unavailable, falling back to direct render:', err);
@@ -918,10 +1056,17 @@ export class EspressoScene {
   };
 
   resize(): void {
-    const w = Math.max(this.canvas.clientWidth || window.innerWidth, 1);
-    const h = Math.max(this.canvas.clientHeight || window.innerHeight, 1);
-    const maxDpr = this.quality === 'high' ? 2.0 : 1.35;
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, maxDpr));
+    const w = Math.max(Math.round(this.canvas.clientWidth || window.innerWidth), 1);
+    const h = Math.max(Math.round(this.canvas.clientHeight || window.innerHeight), 1);
+    const maxDpr = this.quality === 'high' ? (this.isIOS ? 1.5 : 2.0) : 1.25;
+    const dpr = Math.min(window.devicePixelRatio || 1, maxDpr);
+    const pw = Math.round(w * dpr);
+    const ph = Math.round(h * dpr);
+    if (pw === this.lastPixelWidth && ph === this.lastPixelHeight) return;
+    this.lastPixelWidth = pw;
+    this.lastPixelHeight = ph;
+
+    this.renderer.setPixelRatio(dpr);
     this.renderer.setSize(w, h, false);
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
@@ -940,6 +1085,20 @@ export class EspressoScene {
       if (!geo.attributes.tangent && geo.index && geo.attributes.position && geo.attributes.normal && geo.attributes.uv) {
         geo.computeTangents();
       }
+      // Sanitize any zero-length or NaN pole tangents so WebGPU anisotropic BRDF never emits NaN
+      const tan = geo.attributes.tangent as THREE.BufferAttribute | undefined;
+      if (tan) {
+        for (let i = 0; i < tan.count; i++) {
+          const tx = tan.getX(i);
+          const ty = tan.getY(i);
+          const tz = tan.getZ(i);
+          const lenSq = tx * tx + ty * ty + tz * tz;
+          if (!Number.isFinite(lenSq) || lenSq < 1e-6) {
+            tan.setXYZW(i, 1, 0, 0, 1);
+          }
+        }
+        tan.needsUpdate = true;
+      }
     });
   }
 
@@ -947,27 +1106,39 @@ export class EspressoScene {
     const tick = (now: number) => {
       if (this.disposed) return;
       this.rafId = requestAnimationFrame(tick);
+      if (this.recovering) return;
 
       if (!this.tangentsPrepared) {
         this.ensureAnisotropyTangents();
         this.tangentsPrepared = true;
       }
 
-      const dt = Math.min((now - this.lastTime) / 1000, 0.05);
+      const dt = Math.max(0, Math.min((now - this.lastTime) / 1000, 0.05));
       this.lastTime = now;
       this.elapsed += dt;
+
+      // Hide drip-tray scale LED during WDT/Tamp prep close-up so stray digits don't photobomb the background
+      if (this.scaleDisplayPlane) {
+        this.scaleDisplayPlane.visible = this.cameraPreset !== 'prep';
+      }
 
       // Smoothly interpolate camera toward active preset + subtle breathing dolly / interactive scan
       const preset = CAMERA_PRESETS[this.cameraPreset];
       const desiredPos = preset.position.clone();
       const desiredTarget = preset.target.clone();
 
+      // Aspect-aware distance boost on narrow portrait viewports so full bar / canister+scale fit cleanly
+      const aspect = Math.max(this.camera.aspect, 0.35);
+      const portraitPullback = aspect < 0.65 ? 0.65 / aspect : 1.0;
+
       if (this.cameraPreset === 'overview') {
-        // Pan + orbit around the full workstation bar
         desiredTarget.x += this.scanPanX;
-        const offset = desiredPos.clone().sub(preset.target);
+        const offset = desiredPos.clone().sub(preset.target).multiplyScalar(Math.min(1.42, portraitPullback));
         offset.applyAxisAngle(new THREE.Vector3(0, 1, 0), this.scanYaw);
-        offset.y = Math.max(0.06, offset.y + this.scanPitch * 0.45);
+        offset.y = Math.max(0.08, offset.y + this.scanPitch * 0.45);
+        desiredPos.copy(desiredTarget).add(offset);
+      } else if (this.cameraPreset === 'dose') {
+        const offset = desiredPos.clone().sub(preset.target).multiplyScalar(Math.min(1.18, 0.92 + (portraitPullback - 1) * 0.35));
         desiredPos.copy(desiredTarget).add(offset);
       } else if (this.cameraPreset === 'result') {
         // Center the glass vertically when inspecting fullscreen, or raise it into top half above score card
@@ -1004,7 +1175,7 @@ export class EspressoScene {
           this.postProcessing.render();
         } catch (err) {
           console.warn('PostProcessing render failed, falling back to direct render:', err);
-          this.postProcessing = null;
+          this.disposePostProcessing();
           this.renderer.render(this.scene, this.camera);
         }
       } else {
@@ -1018,7 +1189,10 @@ export class EspressoScene {
   dispose(): void {
     this.disposed = true;
     cancelAnimationFrame(this.rafId);
+    this.resizeObserver?.disconnect();
     window.removeEventListener('resize', this.handleResize);
+    document.removeEventListener('visibilitychange', this.handleVisibilityChange);
+    this.disposePostProcessing();
     this.renderer.dispose();
   }
 }

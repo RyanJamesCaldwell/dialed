@@ -1,9 +1,10 @@
 import * as THREE from 'three';
 import {
   createAnodizedBlackMaterial,
-  createBrushedSteelMaterial,
   createChromeMaterial,
   createCoffeeGroundsMaterial,
+  createFlickAnodizedMaterial,
+  createPolishedNeedleMaterial,
   createWalnutMaterial,
 } from './materials';
 import { EspressoScene } from './EspressoScene';
@@ -42,6 +43,8 @@ export class PrepVisuals {
 
   private clumpMesh: THREE.InstancedMesh;
   private clumps: GroundClump[] = [];
+  private flickNeedlesGroup = new THREE.Group();
+  private flickDeploy = 0;
   private dummy = new THREE.Object3D();
 
   private portafilterGroup: THREE.Group;
@@ -98,25 +101,21 @@ export class PrepVisuals {
     this.groundsMesh.receiveShadow = true;
     this.groundsGroup.add(this.groundsMesh);
 
-    // 200 instanced 3D micro-clumps & coarse coffee ground particles on the surface
+    // 200 instanced 3D micro-clumps sharing the exact same dark-roast grounds material
+    // (they genuinely dissolve to 0 as WDT distribution approaches "Silky Level"!)
     const clumpCount = 200;
-    const clumpGeo = new THREE.DodecahedronGeometry(0.00145, 0);
-    const clumpMat = new THREE.MeshStandardMaterial({
-      color: 0x241006,
-      roughness: 0.94,
-      metalness: 0.0,
-    });
-    this.clumpMesh = new THREE.InstancedMesh(clumpGeo, clumpMat, clumpCount);
+    const clumpGeo = new THREE.DodecahedronGeometry(0.00125, 0);
+    this.clumpMesh = new THREE.InstancedMesh(clumpGeo, this.groundsUniforms.material, clumpCount);
     this.clumpMesh.position.y = this.basketInnerY;
     this.clumpMesh.receiveShadow = true;
     for (let i = 0; i < clumpCount; i++) {
-      const rNorm = Math.sqrt((i + 0.5) / clumpCount) * 0.91;
+      const rNorm = Math.sqrt((i + 0.5) / clumpCount) * 0.89;
       const ang = i * 2.3999632 + Math.sin(i * 12.7) * 0.18;
       this.clumps.push({
         x: Math.cos(ang) * rNorm * 0.0268,
         z: Math.sin(ang) * rNorm * 0.0268,
         rNorm,
-        scale: 0.45 + ((i * 37) % 10) * 0.11,
+        scale: 0.45 + ((i * 37) % 10) * 0.1,
         rotY: i * 1.1,
         rotX: i * 0.7,
       });
@@ -141,40 +140,83 @@ export class PrepVisuals {
     this.dosingFunnel.visible = false;
     this.portafilterGroup.add(this.dosingFunnel);
 
-    // 3. WDT needle rake tool (walnut handle + 6 fine stainless steel needles)
+    // 3. Subminimal Flick-style WDT pen (knurled matte-black anodized aluminum + 8 straight 0.35mm needles)
     const walnut = createWalnutMaterial();
-    const steel = createBrushedSteelMaterial({ tint: 0xdad8d4, baseRoughness: 0.18 });
-    const wdtHandle = new THREE.Mesh(new THREE.CylinderGeometry(0.0085, 0.0072, 0.055, 24), walnut);
-    wdtHandle.position.y = 0.058;
-    this.wdtTool.add(wdtHandle);
+    const flickMat = createFlickAnodizedMaterial();
+    const needleMat = createPolishedNeedleMaterial();
+    const chrome = createChromeMaterial();
 
-    const needleGeo = new THREE.CylinderGeometry(0.00035, 0.00025, 0.036, 6);
-    for (let i = 0; i < 6; i++) {
-      const a = (i / 6) * Math.PI * 2;
-      const needle = new THREE.Mesh(needleGeo, steel);
-      needle.position.set(Math.cos(a) * 0.0065, 0.018, Math.sin(a) * 0.0065);
-      needle.rotation.z = -Math.cos(a) * 0.14;
-      needle.rotation.x = Math.sin(a) * 0.14;
-      this.wdtTool.add(needle);
+    // Precision machined cylindrical pen body with tapered nose cone
+    const bodyPts = [
+      new THREE.Vector2(0.0052, 0.032),
+      new THREE.Vector2(0.0068, 0.036),
+      new THREE.Vector2(0.0068, 0.118),
+      new THREE.Vector2(0.0062, 0.122),
+      new THREE.Vector2(0.001, 0.122),
+    ];
+    const flickBody = new THREE.Mesh(new THREE.LatheGeometry(bodyPts, 36), flickMat);
+    flickBody.castShadow = true;
+    this.wdtTool.add(flickBody);
+
+    // Subtle machined chrome accent ring near the nose + top flick retract button
+    const accentRing = new THREE.Mesh(new THREE.TorusGeometry(0.00685, 0.00045, 10, 32), chrome);
+    accentRing.rotation.x = Math.PI / 2;
+    accentRing.position.y = 0.044;
+    this.wdtTool.add(accentRing);
+
+    const flickButton = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.0042, 0.0046, 0.007, 24),
+      createAnodizedBlackMaterial(),
+    );
+    flickButton.position.y = 0.125;
+    this.wdtTool.add(flickButton);
+
+    // 8 ultra-fine straight 0.35mm stainless acupuncture needles (6 outer ring + 2 inner asymmetric)
+    const needleGeo = new THREE.CylinderGeometry(0.00018, 0.00016, 0.036, 8);
+    const needleCoords: Array<[number, number]> = [
+      [0.0044, 0.0],
+      [0.0022, 0.0038],
+      [-0.0022, 0.0038],
+      [-0.0044, 0.0],
+      [-0.0022, -0.0038],
+      [0.0022, -0.0038],
+      [0.0016, 0.0012],
+      [-0.0018, -0.0014],
+    ];
+    for (const [nx, nz] of needleCoords) {
+      const needle = new THREE.Mesh(needleGeo, needleMat);
+      needle.position.set(nx, 0.017, nz);
+      this.flickNeedlesGroup.add(needle);
     }
+    this.wdtTool.add(this.flickNeedlesGroup);
     this.wdtTool.position.set(0, this.basketTopY + 0.005, 0);
     this.wdtTool.visible = false;
     this.portafilterGroup.add(this.wdtTool);
 
-    // 4. Calibrated 58.5mm stainless & walnut tamper
-    const chrome = createChromeMaterial();
-    const baseDisk = new THREE.Mesh(new THREE.CylinderGeometry(0.0272, 0.0274, 0.011, 48), chrome);
-    baseDisk.position.y = 0.0055;
+    // 4. Calibrated 58.5mm stainless & walnut tamper with chamfered precision base
+    const basePts = [
+      new THREE.Vector2(0.001, 0.0),
+      new THREE.Vector2(0.0274, 0.0),
+      new THREE.Vector2(0.0282, 0.0012),
+      new THREE.Vector2(0.0282, 0.0105),
+      new THREE.Vector2(0.0268, 0.012),
+      new THREE.Vector2(0.012, 0.012),
+    ];
+    const baseDisk = new THREE.Mesh(new THREE.LatheGeometry(basePts, 48), chrome);
     baseDisk.castShadow = true;
     this.tamperTool.add(baseDisk);
 
+    const collar = new THREE.Mesh(new THREE.CylinderGeometry(0.0112, 0.0122, 0.007, 28), chrome);
+    collar.position.y = 0.0145;
+    this.tamperTool.add(collar);
+
     const tamperPts = [
-      new THREE.Vector2(0.012, 0.011),
-      new THREE.Vector2(0.010, 0.024),
-      new THREE.Vector2(0.0155, 0.048),
-      new THREE.Vector2(0.0175, 0.064),
-      new THREE.Vector2(0.014, 0.075),
-      new THREE.Vector2(0.0, 0.078),
+      new THREE.Vector2(0.0112, 0.016),
+      new THREE.Vector2(0.0102, 0.026),
+      new THREE.Vector2(0.0158, 0.050),
+      new THREE.Vector2(0.0176, 0.065),
+      new THREE.Vector2(0.0138, 0.076),
+      new THREE.Vector2(0.0, 0.079),
     ];
     const tamperHandle = new THREE.Mesh(new THREE.LatheGeometry(tamperPts, 32), walnut);
     tamperHandle.castShadow = true;
@@ -243,11 +285,16 @@ export class PrepVisuals {
     this.groundsUniforms.grindCoarseness.value = (prep.grindSetting - 1) / 8;
     const compressed = phase === 'tamp' || !isPrep ? prep.tampPressure : 0;
     this.groundsUniforms.tampCompression.value = compressed;
+    this.groundsUniforms.smoothness.value = THREE.MathUtils.clamp(
+      prep.distribution * 0.92 + compressed * 0.45,
+      0,
+      1,
+    );
 
     const doseFill = Math.min(1.15, Math.max(0, (prep.doseGrams / 18.0) * groundFill));
     const baseHeight = (0.002 + doseFill * 0.0165) * (1 - compressed * 0.26);
-    const clumpAmp = (1 - prep.distribution) * 0.0054 * (1 - compressed * 0.65) * groundFill;
-    const moundAmp = (1 - prep.distribution * 0.88) * 0.0052 * (1 - compressed * 0.85) * groundFill;
+    const clumpAmp = Math.pow(1 - prep.distribution, 1.35) * 0.0052 * (1 - compressed * 0.78) * groundFill;
+    const moundAmp = Math.pow(1 - prep.distribution * 0.95, 1.2) * 0.005 * (1 - compressed * 0.9) * groundFill;
     const tiltSlope = phase === 'tamp' || !isPrep ? prep.tampTilt * 0.0065 : 0;
     const tiltCos = Math.cos(prep.tiltAngleRad);
     const tiltSin = Math.sin(prep.tiltAngleRad);
@@ -258,10 +305,11 @@ export class PrepVisuals {
       const x = this.basePositions[i];
       const z = this.basePositions[i + 2];
       const rNorm = Math.min(1, Math.hypot(x, z) / 0.0294);
+      const tiltOffset = ((x * tiltCos + z * tiltSin) / 0.0282) * tiltSlope;
 
-      // Outer ring drops slightly into a flush skirt against the inner stainless basket wall
+      // Outer ring stays flush with the stainless basket wall (tiny 0.35mm bevel, no bright gap ring!)
       if (rNorm > 0.96) {
-        arr[i + 1] = Math.max(0.0005, baseHeight - 0.003);
+        arr[i + 1] = Math.max(0.0008, baseHeight - 0.00035 - tiltOffset);
         continue;
       }
 
@@ -271,26 +319,20 @@ export class PrepVisuals {
           Math.sin((x + z) * 260) * 0.4) *
         clumpAmp *
         (1 - rNorm * 0.35);
-      const tiltOffset = ((x * tiltCos + z * tiltSin) / 0.0282) * tiltSlope;
 
       arr[i + 1] = Math.max(0.001, baseHeight + mound + clumps - tiltOffset);
     }
     posAttr.needsUpdate = true;
     this.groundsGeo.computeVertexNormals();
 
-    // Update 200 instanced 3D micro-clumps resting on the surface (flatten as WDT + tamp progress)
-    const visibleClumps = Math.round(
-      this.clumps.length * groundFill * (1 - compressed * 0.82),
-    );
-    const clumpHeightScale = (1 - prep.distribution * 0.62) * (1 - compressed * 0.8);
-    for (let i = 0; i < this.clumps.length; i++) {
-      if (i >= visibleClumps || !this.groundsGroup.visible) {
-        this.dummy.position.set(0, -10, 0);
-        this.dummy.scale.setScalar(0.0001);
-        this.dummy.updateMatrix();
-        this.clumpMesh.setMatrixAt(i, this.dummy.matrix);
-        continue;
-      }
+    // Dissolve 3D micro-clumps genuinely to zero as WDT approaches "Silky Level" (0.94+)
+    const clumpRemain =
+      (1 - THREE.MathUtils.smoothstep(prep.distribution, 0.25, 0.94)) * (1 - compressed * 0.92);
+    const visibleClumps = this.groundsGroup.visible
+      ? Math.round(this.clumps.length * groundFill * clumpRemain)
+      : 0;
+    this.clumpMesh.count = visibleClumps;
+    for (let i = 0; i < visibleClumps; i++) {
       const c = this.clumps[i];
       const mound = (1 - c.rNorm * c.rNorm) * moundAmp;
       const clumps =
@@ -301,30 +343,38 @@ export class PrepVisuals {
       const tiltOffset = ((c.x * tiltCos + c.z * tiltSin) / 0.0282) * tiltSlope;
       const surfY = Math.max(0.001, baseHeight + mound + clumps - tiltOffset);
 
-      this.dummy.position.set(c.x, surfY + 0.0004, c.z);
+      this.dummy.position.set(c.x, surfY + 0.00025, c.z);
       this.dummy.rotation.set(c.rotX, c.rotY, 0);
-      const s = c.scale * (0.45 + clumpHeightScale * 0.95);
-      this.dummy.scale.set(s, s * (0.45 + clumpHeightScale * 0.55), s);
+      const s = c.scale * (0.18 + clumpRemain * 0.85);
+      this.dummy.scale.set(s, s * (0.25 + clumpRemain * 0.55), s);
       this.dummy.updateMatrix();
       this.clumpMesh.setMatrixAt(i, this.dummy.matrix);
     }
-    this.clumpMesh.instanceMatrix.needsUpdate = true;
-
-    // WDT tool animation
-    this.wdtTool.visible = phase === 'distribute';
-    if (this.wdtTool.visible) {
-      const targetX = wdtCursor.x * 0.016;
-      const targetZ = wdtCursor.y * 0.016;
-      const targetY = this.basketInnerY + baseHeight + (wdtCursor.active ? -0.002 : 0.018);
-      this.wdtTool.position.x += (targetX - this.wdtTool.position.x) * Math.min(1, dt * 16);
-      this.wdtTool.position.z += (targetZ - this.wdtTool.position.z) * Math.min(1, dt * 16);
-      this.wdtTool.position.y += (targetY - this.wdtTool.position.y) * Math.min(1, dt * 14);
+    if (visibleClumps > 0) {
+      this.clumpMesh.instanceMatrix.needsUpdate = true;
     }
 
-    // Tamper animation
+    // Subminimal Flick WDT pen animation + flick-out needle deployment
+    this.wdtTool.visible = phase === 'distribute';
+    const targetDeploy = phase === 'distribute' ? 1 : 0;
+    this.flickDeploy += (targetDeploy - this.flickDeploy) * Math.min(1, dt * 11);
+    this.flickNeedlesGroup.position.y = (1 - this.flickDeploy) * 0.032;
+    if (this.wdtTool.visible) {
+      const targetX = wdtCursor.x * 0.017;
+      const targetZ = wdtCursor.y * 0.017;
+      const targetY = this.basketInnerY + baseHeight + (wdtCursor.active ? -0.0025 : 0.015);
+      this.wdtTool.position.x += (targetX - this.wdtTool.position.x) * Math.min(1, dt * 18);
+      this.wdtTool.position.z += (targetZ - this.wdtTool.position.z) * Math.min(1, dt * 18);
+      this.wdtTool.position.y += (targetY - this.wdtTool.position.y) * Math.min(1, dt * 15);
+      // Slight natural barista wrist lean while raking
+      this.wdtTool.rotation.z = -wdtCursor.x * 0.08;
+      this.wdtTool.rotation.x = wdtCursor.y * 0.08;
+    }
+
+    // Calibrated 58.5mm tamper animation
     this.tamperTool.visible = phase === 'tamp';
     if (this.tamperTool.visible) {
-      const hoverY = this.basketInnerY + baseHeight + (tampActive ? 0.0 : 0.022);
+      const hoverY = this.basketInnerY + baseHeight + (tampActive ? -0.0005 : 0.020);
       this.tamperTool.position.y += (hoverY - this.tamperTool.position.y) * Math.min(1, dt * 14);
       const tiltRad = prep.tampTilt * 0.24;
       this.tamperTool.rotation.z = -tiltCos * tiltRad;

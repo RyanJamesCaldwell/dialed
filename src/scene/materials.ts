@@ -45,40 +45,89 @@ export function createBrushedSteelMaterial(options?: {
   baseRoughness?: number;
   streakScaleX?: number;
   streakScaleY?: number;
+  anisotropy?: number;
+  anisotropyRotation?: number;
+  envMapIntensity?: number;
 }): MeshPhysicalNodeMaterial {
   const mat = new MeshPhysicalNodeMaterial();
   const baseColor = new THREE.Color(options?.tint ?? 0xd4d2ce);
-  const baseRough = options?.baseRoughness ?? 0.24;
+  const baseRough = Math.max(0.14, options?.baseRoughness ?? 0.26);
   const sx = options?.streakScaleX ?? 180.0;
   const sy = options?.streakScaleY ?? 14.0;
 
   const grain = noise2D(vec2(uv().x.mul(sx), uv().y.mul(sy)));
   const fineGrain = noise2D(vec2(uv().x.mul(sx * 2.3), uv().y.mul(sy * 1.5)));
+  const smudge = noise2D(uv().mul(6.5));
   const brushed = grain.mul(0.65).add(fineGrain.mul(0.35));
 
   mat.colorNode = vec3(baseColor.r, baseColor.g, baseColor.b).mul(
     float(0.92).add(brushed.mul(0.14)),
   );
-  mat.metalnessNode = float(0.96);
-  mat.roughnessNode = clamp(float(baseRough).add(brushed.sub(0.5).mul(0.14)), 0.1, 0.52);
-  mat.anisotropy = 0.72;
-  mat.anisotropyRotation = 0;
-  mat.clearcoat = 0.08;
-  mat.clearcoatRoughness = 0.3;
+  mat.metalnessNode = float(0.94);
+  mat.roughnessNode = clamp(
+    float(baseRough).add(brushed.sub(0.5).mul(0.14)).add(smudge.sub(0.5).mul(0.06)),
+    0.12,
+    0.58,
+  );
+  // Default anisotropy = 0 so non-indexed RoundedBoxGeometry never triggers WebGPU computeTangents errors;
+  // stretched procedural brush grain + clearcoat deliver crisp brushed highlights without tangent hazards.
+  mat.anisotropy = options?.anisotropy ?? 0.0;
+  mat.anisotropyRotation = options?.anisotropyRotation ?? 0;
+  mat.clearcoat = 0.14;
+  mat.clearcoatRoughness = 0.24;
+  if (options?.envMapIntensity !== undefined) {
+    mat.envMapIntensity = options.envMapIntensity;
+  }
   return mat;
 }
 
 /**
  * Mirror-polished chrome for E61 group head & portafilter collar.
+ * Roughness floor >= 0.09 with subtle fingerprint/micro-breakup prevents WebGPU HalfFloat fireflies.
  */
 export function createChromeMaterial(): MeshPhysicalNodeMaterial {
   const mat = new MeshPhysicalNodeMaterial();
   const micro = noise2D(uv().mul(90.0));
-  mat.colorNode = vec3(0.95, 0.94, 0.92);
-  mat.metalnessNode = float(1.0);
-  mat.roughnessNode = float(0.055).add(micro.mul(0.025));
-  mat.clearcoat = 0.35;
-  mat.clearcoatRoughness = 0.06;
+  const smudge = noise2D(uv().mul(5.5));
+  mat.colorNode = vec3(0.93, 0.92, 0.90);
+  mat.metalnessNode = float(0.98);
+  mat.roughnessNode = clamp(float(0.092).add(micro.mul(0.025)).add(smudge.mul(0.055)), 0.09, 0.22);
+  mat.clearcoat = 0.28;
+  mat.clearcoatRoughness = 0.09;
+  return mat;
+}
+
+/**
+ * Isotropic polished stainless steel for thin needles/spouts (no anisotropy -> zero tangent NaN risk).
+ */
+export function createPolishedNeedleMaterial(): MeshPhysicalNodeMaterial {
+  const mat = new MeshPhysicalNodeMaterial();
+  mat.colorNode = vec3(0.88, 0.87, 0.85);
+  mat.metalnessNode = float(0.96);
+  mat.roughnessNode = float(0.15);
+  mat.clearcoat = 0.15;
+  mat.clearcoatRoughness = 0.14;
+  return mat;
+}
+
+/**
+ * Matte-black anodized aluminum with subtle diamond knurling for the Subminimal Flick WDT pen.
+ */
+export function createFlickAnodizedMaterial(): MeshPhysicalNodeMaterial {
+  const mat = new MeshPhysicalNodeMaterial();
+  const micro = noise2D(uv().mul(200.0));
+  // Subtle diamond-knurl micro-pattern along the mid-grip band (v in 0.25..0.68)
+  const inGrip = smoothstep(0.22, 0.28, uv().y).mul(smoothstep(0.72, 0.66, uv().y));
+  const knurl = sin(uv().x.mul(180.0))
+    .mul(sin(uv().y.mul(95.0)))
+    .mul(0.5)
+    .add(0.5)
+    .mul(inGrip);
+  mat.colorNode = vec3(0.032, 0.032, 0.036).add(knurl.mul(0.018)).add(micro.mul(0.006));
+  mat.metalnessNode = float(0.58);
+  mat.roughnessNode = clamp(float(0.42).add(knurl.mul(0.14)).add(micro.mul(0.06)), 0.32, 0.68);
+  mat.clearcoat = 0.12;
+  mat.clearcoatRoughness = 0.36;
   return mat;
 }
 
@@ -88,29 +137,31 @@ export function createChromeMaterial(): MeshPhysicalNodeMaterial {
 export function createAnodizedBlackMaterial(): MeshStandardNodeMaterial {
   const mat = new MeshStandardNodeMaterial();
   const micro = noise2D(uv().mul(140.0));
-  mat.colorNode = vec3(0.065, 0.063, 0.066).add(micro.mul(0.012));
-  mat.metalnessNode = float(0.35);
-  mat.roughnessNode = float(0.56).add(micro.mul(0.1));
+  const smudge = noise2D(uv().mul(7.0));
+  mat.colorNode = vec3(0.055, 0.054, 0.058).add(micro.mul(0.012));
+  mat.metalnessNode = float(0.38);
+  mat.roughnessNode = clamp(float(0.52).add(micro.mul(0.1)).add(smudge.mul(0.06)), 0.42, 0.72);
   return mat;
 }
 
 /**
- * Turned walnut handle with flowing wood grain.
+ * Turned American walnut handle with high-frequency flowing wood grain and satin oil finish.
  */
 export function createWalnutMaterial(): MeshPhysicalNodeMaterial {
   const mat = new MeshPhysicalNodeMaterial();
-  const p = positionLocal.mul(vec3(26.0, 26.0, 5.5));
-  const warp = noise2D(vec2(p.x.mul(0.7), p.z.mul(0.45))).mul(2.4);
-  const rings = sin(length(vec2(p.x, p.y)).mul(2.8).add(warp)).mul(0.5).add(0.5);
-  const pore = noise2D(vec2(p.x.mul(6.0), p.z.mul(1.2)));
+  const p = positionLocal.mul(vec3(48.0, 48.0, 11.0));
+  const warp = noise2D(vec2(p.x.mul(0.65), p.z.mul(0.42))).mul(2.8);
+  const rings = sin(length(vec2(p.x, p.y)).mul(3.4).add(warp)).mul(0.5).add(0.5);
+  const pore = noise2D(vec2(p.x.mul(12.0), p.z.mul(2.4)));
+  const finePore = noise2D(vec2(p.x.mul(28.0), p.z.mul(5.5)));
 
-  const lightWood = vec3(0.28, 0.15, 0.08);
-  const darkWood = vec3(0.09, 0.045, 0.022);
-  mat.colorNode = mix(darkWood, lightWood, rings.mul(0.8).add(pore.mul(0.2)));
-  mat.metalnessNode = float(0.02);
-  mat.roughnessNode = float(0.34).add(pore.mul(0.14));
-  mat.clearcoat = 0.28;
-  mat.clearcoatRoughness = 0.25;
+  const lightWood = vec3(0.24, 0.125, 0.062);
+  const darkWood = vec3(0.062, 0.028, 0.012);
+  mat.colorNode = mix(darkWood, lightWood, rings.mul(0.72).add(pore.mul(0.18)).add(finePore.mul(0.1)));
+  mat.metalnessNode = float(0.01);
+  mat.roughnessNode = clamp(float(0.38).add(pore.mul(0.16)).add(finePore.mul(0.08)), 0.3, 0.68);
+  mat.clearcoat = 0.22;
+  mat.clearcoatRoughness = 0.4;
   return mat;
 }
 
@@ -163,32 +214,53 @@ export function createPerforatedBasketMaterial() {
 /**
  * Thick-walled borosilicate espresso glass with realistic refraction.
  */
+/**
+ * Crystal-clear double-walled / flared espresso glass.
+ * Uses physical clearcoat transparency without WebGPU transmission backdrop copy
+ * (eliminates rgba16float/bgra8unorm copyFramebufferToTexture errors and saves a full pass on mobile).
+ */
 export function createEspressoGlassMaterial(): MeshPhysicalNodeMaterial {
   const mat = new MeshPhysicalNodeMaterial();
   mat.color = new THREE.Color(0xffffff);
-  mat.transmission = 0.94;
-  mat.opacity = 1.0;
+  mat.opacity = 0.11;
   mat.transparent = true;
-  mat.ior = 1.47;
-  mat.thickness = 0.009;
-  mat.roughness = 0.035;
+  mat.depthWrite = false;
+  mat.ior = 1.5;
+  mat.roughness = 0.04;
   mat.metalness = 0.0;
-  mat.attenuationColor = new THREE.Color(0xfff5e8);
-  mat.attenuationDistance = 0.14;
-  mat.envMapIntensity = 1.35;
-  mat.clearcoat = 0.5;
-  mat.clearcoatRoughness = 0.03;
+  mat.envMapIntensity = 1.6;
+  mat.clearcoat = 1.0;
+  mat.clearcoatRoughness = 0.04;
+  mat.side = THREE.FrontSide;
   return mat;
 }
 
 /**
- * Soft contact shadow disc placed under the espresso glass on the scale pad.
+ * Soft contact shadow disc placed under round counter objects (glass, canister, dosing cup).
  */
-export function createContactShadowMaterial(): MeshStandardNodeMaterial {
+export function createContactShadowMaterial(opacity = 0.68): MeshStandardNodeMaterial {
   const mat = new MeshStandardNodeMaterial();
   const d = length(uv().sub(vec2(0.5, 0.5)).mul(2.0));
-  const alpha = smoothstep(1.0, 0.25, d).mul(0.68);
-  mat.colorNode = vec3(0.01, 0.008, 0.006);
+  const alpha = smoothstep(1.0, 0.22, d).mul(opacity);
+  mat.colorNode = vec3(0.008, 0.006, 0.005);
+  mat.opacityNode = alpha;
+  mat.transparent = true;
+  mat.roughnessNode = float(1.0);
+  mat.metalnessNode = float(0.0);
+  mat.depthWrite = false;
+  return mat;
+}
+
+/**
+ * Soft rounded-rect contact shadow decal placed under rectangular bar equipment (scales, grinder, knock box, machine).
+ */
+export function createRectContactShadowMaterial(opacity = 0.62): MeshStandardNodeMaterial {
+  const mat = new MeshStandardNodeMaterial();
+  const p = uv().sub(vec2(0.5, 0.5)).mul(2.0);
+  const edge = p.abs().sub(vec2(0.72, 0.72)).max(0.0);
+  const dist = length(edge);
+  const alpha = smoothstep(0.32, 0.0, dist).mul(opacity);
+  mat.colorNode = vec3(0.008, 0.006, 0.005);
   mat.opacityNode = alpha;
   mat.transparent = true;
   mat.roughnessNode = float(1.0);
@@ -199,31 +271,53 @@ export function createContactShadowMaterial(): MeshStandardNodeMaterial {
 
 /**
  * Roasted coffee grounds material with deep espresso-roast granular micro-texture.
+ * Transitions smoothly from crumbly/clumpy (smoothness=0) to velvety combed espresso (smoothness=1).
  */
 export function createCoffeeGroundsMaterial() {
   const grindCoarseness = uniform(0.45); // 0 = ultra-fine, 1 = coarse
   const tampCompression = uniform(0.0); // 0 = fluffy mound, 1 = smooth compacted puck
-  const mat = new MeshStandardNodeMaterial();
+  const smoothness = uniform(0.0); // 0 = clumpy, 1 = velvety silky WDT bed
+  const mat = new MeshPhysicalNodeMaterial();
 
-  const scale = mix(float(145.0), float(52.0), grindCoarseness);
+  const centered = uv().sub(vec2(0.5, 0.5)).mul(2.0);
+  const r = length(centered);
+  const scale = mix(float(165.0), float(58.0), grindCoarseness);
   const g1 = noise2D(uv().mul(scale));
   const g2 = noise2D(uv().mul(scale.mul(2.4)).add(vec2(13.7, 7.3)));
   const g3 = noise2D(uv().mul(scale.mul(5.1)).add(vec2(4.1, 19.2)));
-  const grain = g1.mul(0.5).add(g2.mul(0.32)).add(g3.mul(0.18));
+  const coarseGrain = g1.mul(0.5).add(g2.mul(0.32)).add(g3.mul(0.18));
+  const fineVelvet = g2.mul(0.45).add(g3.mul(0.55));
+  const grain = mix(coarseGrain, fineVelvet, smoothness.mul(0.82));
+
+  // Subtle concentric WDT rake micro-lines that emerge during distribution and vanish on tamp
+  const rake = sin(r.mul(46.0).add(g1.mul(1.8)))
+    .mul(0.5)
+    .add(0.5)
+    .mul(smoothness)
+    .mul(float(1.0).sub(tampCompression))
+    .mul(0.08);
 
   // Deep espresso roast (linear RGB — stays rich dark brown under WebGPU HDRI)
-  const crevice = vec3(0.008, 0.0032, 0.0012);
-  const darkRoast = vec3(0.022, 0.0095, 0.0038);
-  const roastedFleck = vec3(0.056, 0.026, 0.0105);
+  const crevice = vec3(0.007, 0.0028, 0.001);
+  const darkRoast = vec3(0.021, 0.009, 0.0036);
+  const velvetyRoast = vec3(0.032, 0.0145, 0.0058);
+  const roastedFleck = vec3(0.052, 0.024, 0.0095);
 
-  const midCol = mix(crevice, darkRoast, smoothstep(0.18, 0.58, grain));
-  const col = mix(midCol, roastedFleck, smoothstep(0.66, 0.94, grain));
+  const midCol = mix(crevice, mix(darkRoast, velvetyRoast, smoothness), smoothstep(0.16, 0.56, grain));
+  const col = mix(midCol, roastedFleck, smoothstep(0.68, 0.95, grain).mul(float(1.0).sub(smoothness.mul(0.45))));
 
-  mat.colorNode = col.mul(mix(float(1.0), float(0.78), tampCompression));
-  mat.roughnessNode = mix(float(0.92).add(grain.mul(0.07)), float(0.64), tampCompression);
-  mat.metalnessNode = float(0.01);
+  mat.colorNode = col.mul(float(1.0).add(rake)).mul(mix(float(1.0), float(0.8), tampCompression));
+  mat.roughnessNode = mix(
+    mix(float(0.95), float(0.86), smoothness).add(grain.mul(0.04)),
+    float(0.62),
+    tampCompression,
+  );
+  mat.metalnessNode = float(0.0);
+  mat.sheen = 0.35;
+  mat.sheenRoughness = 0.72;
+  mat.sheenColor = new THREE.Color(0x523018);
 
-  return { material: mat, grindCoarseness, tampCompression };
+  return { material: mat, grindCoarseness, tampCompression, smoothness };
 }
 
 /**
@@ -301,12 +395,19 @@ export function createSiliconeMatMaterial(): MeshStandardNodeMaterial {
  */
 export function createWarmWoodCounterMaterial(): MeshStandardNodeMaterial {
   const mat = new MeshStandardNodeMaterial();
-  const p = uv().mul(vec2(10.0, 32.0));
-  const n = noise2D(p);
-  const streak = sin(p.x.mul(3.5).add(n.mul(3.2))).mul(0.5).add(0.5);
-  mat.colorNode = mix(vec3(0.11, 0.068, 0.042), vec3(0.18, 0.115, 0.072), streak);
-  mat.roughnessNode = float(0.46).add(n.mul(0.12));
-  mat.metalnessNode = float(0.03);
+  const p = uv().mul(vec2(18.0, 48.0));
+  const n1 = noise2D(p);
+  const n2 = noise2D(p.mul(3.2).add(vec2(5.1, 11.4)));
+  const plankIndex = floor(uv().y.mul(8.0));
+  const plankShade = hash21(vec2(plankIndex, 1.7)).mul(0.18);
+  const streak = sin(p.x.mul(2.8).add(n1.mul(3.6)).add(plankIndex.mul(1.7))).mul(0.5).add(0.5);
+  const seam = smoothstep(0.02, 0.06, fract(uv().y.mul(8.0))).mul(
+    smoothstep(0.02, 0.06, float(1.0).sub(fract(uv().y.mul(8.0)))),
+  );
+  const baseCol = mix(vec3(0.085, 0.048, 0.028), vec3(0.155, 0.095, 0.056), streak.mul(0.72).add(n2.mul(0.28)));
+  mat.colorNode = baseCol.mul(float(0.86).add(plankShade)).mul(float(0.72).add(seam.mul(0.28)));
+  mat.roughnessNode = clamp(float(0.42).add(n1.mul(0.16)).add(n2.mul(0.08)), 0.34, 0.68);
+  mat.metalnessNode = float(0.02);
   return mat;
 }
 

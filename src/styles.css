@@ -243,19 +243,19 @@ body {
   background: var(--accent-bright);
 }
 
-/* Telemetry bar */
+/* Telemetry bar — docked right above the Pull control card so it NEVER overlaps the portafilter */
 .telemetry {
   position: absolute;
-  top: calc(var(--safe-top) + 60px);
+  bottom: calc(var(--safe-bottom) + 126px);
   left: 50%;
   transform: translateX(-50%);
   z-index: 20;
   display: flex;
   align-items: center;
   gap: 14px;
-  padding: 8px 16px;
+  padding: 7px 16px;
   border-radius: 14px;
-  background: rgba(14, 11, 9, 0.72);
+  background: rgba(14, 11, 9, 0.78);
   border: 1px solid var(--border);
   backdrop-filter: blur(14px);
   -webkit-backdrop-filter: blur(14px);
@@ -375,6 +375,46 @@ body {
 
 .secondary-btn:active {
   transform: scale(0.97);
+}
+
+.secondary-btn:disabled,
+.primary-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.nudge-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 7px;
+}
+
+.micro-btn {
+  flex: 1;
+  height: 32px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 224, 184, 0.16);
+  background: rgba(255, 224, 184, 0.06);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.micro-btn:active {
+  transform: scale(0.97);
+  background: rgba(240, 184, 115, 0.16);
+}
+
+.nudge-label {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--muted);
+  min-width: 72px;
+  text-align: center;
 }
 
 .confirm-btn {

@@ -224,6 +224,7 @@ export class ExtractionVisuals {
   private streamUniforms: ReturnType<typeof createStreamMaterial>;
 
   private espressoBodyMesh: THREE.Mesh;
+  private cremaMeniscusMesh: THREE.Mesh;
   private cremaMesh: THREE.Mesh;
   private cremaUniforms: ReturnType<typeof createCremaMaterial>;
 
@@ -273,22 +274,44 @@ export class ExtractionVisuals {
     this.streamMesh.frustumCulled = false;
     this.group.add(this.streamMesh);
 
-    // 3. Rising espresso liquid body inside glass cup (deep obsidian-mahogany body)
-    const bodyGeo = new THREE.CylinderGeometry(0.0258, 0.0215, 1.0, 48, 1, false);
+    // 3. Rising espresso liquid body inside glass cup:
+    //    deep opaque obsidian-mahogany heart transitioning into a rich 5mm hazelnut crema band at the top!
+    const bodyGeo = new THREE.CylinderGeometry(0.0256, 0.0214, 1.0, 48, 8, false);
     bodyGeo.translate(0, 0.5, 0);
-    const bodyMat = new THREE.MeshPhysicalMaterial({
-      color: 0x0e0402,
-      roughness: 0.15,
-      metalness: 0.0,
-      clearcoat: 0.35,
-    });
+    const bodyMat = new MeshPhysicalNodeMaterial();
+    const h = clamp(uv().y, 0.0, 1.0);
+    const espressoHeart = vec3(0.018, 0.005, 0.0015);
+    const espressoRim = vec3(0.055, 0.018, 0.0045);
+    const cremaBand = vec3(0.24, 0.105, 0.024);
+    const midGrad = mix(espressoHeart, espressoRim, smoothstep(0.55, 0.84, h));
+    bodyMat.colorNode = mix(midGrad, cremaBand, smoothstep(0.83, 0.98, h));
+    bodyMat.roughnessNode = mix(float(0.14), float(0.42), smoothstep(0.84, 0.98, h));
+    bodyMat.metalnessNode = float(0.0);
+    bodyMat.clearcoat = 0.28;
+    bodyMat.clearcoatRoughness = 0.18;
+    bodyMat.envMapIntensity = 0.35;
     this.espressoBodyMesh = new THREE.Mesh(bodyGeo, bodyMat);
     this.espressoBodyMesh.position.y = this.liquidBottomY;
     this.espressoBodyMesh.visible = false;
     this.group.add(this.espressoBodyMesh);
 
+    // Subtle warm golden-hazelnut meniscus ring hugging the inner glass wall at the crema line
+    const meniscusMat = new THREE.MeshPhysicalMaterial({
+      color: 0x6b3210,
+      roughness: 0.28,
+      metalness: 0.0,
+      clearcoat: 0.6,
+      clearcoatRoughness: 0.15,
+      envMapIntensity: 0.45,
+    });
+    this.cremaMeniscusMesh = new THREE.Mesh(new THREE.TorusGeometry(0.0252, 0.0009, 10, 48), meniscusMat);
+    this.cremaMeniscusMesh.rotation.x = Math.PI / 2;
+    this.cremaMeniscusMesh.position.y = this.liquidBottomY;
+    this.cremaMeniscusMesh.visible = false;
+    this.group.add(this.cremaMeniscusMesh);
+
     // 4. 2D GPU-simulated crema surface disc sitting atop the liquid level
-    const cremaGeo = new THREE.CircleGeometry(0.0258, 48);
+    const cremaGeo = new THREE.CircleGeometry(0.0256, 48);
     cremaGeo.rotateX(-Math.PI / 2);
     this.cremaUniforms = createCremaMaterial();
     this.cremaMesh = new THREE.Mesh(cremaGeo, this.cremaUniforms.material);
@@ -334,13 +357,18 @@ export class ExtractionVisuals {
       this.espressoBodyMesh.visible = true;
       this.espressoBodyMesh.scale.set(innerRadius / 0.0258, liquidHeight, innerRadius / 0.0258);
 
+      const cremaScale = innerRadius / 0.0258;
       this.cremaMesh.visible = true;
       this.cremaMesh.position.y = surfaceY + 0.0004;
-      const cremaScale = innerRadius / 0.0258;
       this.cremaMesh.scale.set(cremaScale, 1, cremaScale);
+
+      this.cremaMeniscusMesh.visible = true;
+      this.cremaMeniscusMesh.position.y = surfaceY + 0.0002;
+      this.cremaMeniscusMesh.scale.set(cremaScale, cremaScale, 1);
     } else {
       this.espressoBodyMesh.visible = false;
       this.cremaMesh.visible = false;
+      this.cremaMeniscusMesh.visible = false;
     }
 
     // Update 2D crema GPU uniforms

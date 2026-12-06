@@ -1,7 +1,7 @@
 import { EspressoScene, type QualityTier } from './scene/EspressoScene';
 import { ExtractionVisuals } from './scene/ExtractionVisuals';
 import { PrepVisuals, type GamePhase } from './scene/PrepVisuals';
-import { BaristaStation } from './scene/BaristaStation';
+import { BaristaStation, GRAMS_PER_BEAN } from './scene/BaristaStation';
 import { SoundEngine } from './audio/soundEngine';
 import {
   createDefaultPrep,
@@ -37,6 +37,7 @@ let prepVisuals: PrepVisuals;
 let baristaStation: BaristaStation;
 
 let phase: GamePhase = 'dose';
+let cupBeanCount = 0; // Exact integer bean count (1 bean = 0.13g) -> zero 120Hz ProMotion rounding bugs!
 let prep: PrepState = {
   ...createDefaultPrep(),
   doseGrams: 0.0,
@@ -51,16 +52,29 @@ let pumpHeld = false;
 let shotCompleted = false;
 let tampHeld = false;
 let tampCalibratedClicked = false;
-let scoopHeld = false;
-let scoopBeanTimer = 0;
 let grindHeld = false;
-let grindProgress = 0; // 0 = empty portafilter under grinder, 1 = fully ground!
+let grindProgress = 0; // 0 = empty portafilter under grinder, 1 = fully ground
 let deviceTiltX = 0;
 let deviceTiltY = 0;
 let wdtCursor = { x: 0, y: 0, active: false };
 let wdtPrevAngle: number | null = null;
 let wdtOrbitAccum = 0;
 let lastWdtSoundTime = 0;
+let pullAbortController: AbortController | null = null;
+
+function haptic(ms = 10) {
+  try {
+    navigator.vibrate?.(ms);
+  } catch {
+    // Ignore on browsers without vibrate
+  }
+}
+
+function setCupBeanCount(nextCount: number) {
+  cupBeanCount = Math.max(0, Math.min(168, Math.round(nextCount)));
+  prep.doseGrams = Math.round(cupBeanCount * GRAMS_PER_BEAN * 10) / 10;
+  syncDoseUI();
+}
 
 // Listen for mobile device tilt (DeviceOrientationEvent) during tamp
 window.addEventListener('deviceorientation', (e) => {
@@ -116,31 +130,55 @@ btnOverview.addEventListener('click', () => {
   setOverviewMode(!overviewActive);
 });
 
-// Touch / pointer drag on the 3D canvas scans the workstation (BAR mode) or orbits the poured espresso (Result mode)
+// Touch / pointer drag on the 3D canvas:
+// - BAR/Result mode: scans workstation or orbits poured espresso glass
+// - Dose mode: drag left->right to scoop canister -> cup, drag right->left to return cup -> canister!
 let scanDragging = false;
 let scanLastX = 0;
 let scanLastY = 0;
+let doseDragStartX: number | null = null;
 
 canvas.addEventListener('pointerdown', (e) => {
   const mode = espressoScene.getCameraPreset();
-  if (mode !== 'overview' && mode !== 'result') return;
-  scanDragging = true;
-  scanLastX = e.clientX;
-  scanLastY = e.clientY;
-  canvas.setPointerCapture(e.pointerId);
+  if (mode === 'overview' || mode === 'result') {
+    scanDragging = true;
+    scanLastX = e.clientX;
+    scanLastY = e.clientY;
+    canvas.setPointerCapture(e.pointerId);
+    return;
+  }
+  if (phase === 'dose') {
+    sound.unlock();
+    doseDragStartX = e.clientX;
+    canvas.setPointerCapture(e.pointerId);
+  }
 });
 
 canvas.addEventListener('pointermove', (e) => {
-  if (!scanDragging) return;
-  const dx = e.clientX - scanLastX;
-  const dy = e.clientY - scanLastY;
-  scanLastX = e.clientX;
-  scanLastY = e.clientY;
-  espressoScene.addScanDelta(dx, dy);
+  if (scanDragging) {
+    const dx = e.clientX - scanLastX;
+    const dy = e.clientY - scanLastY;
+    scanLastX = e.clientX;
+    scanLastY = e.clientY;
+    espressoScene.addScanDelta(dx, dy);
+    return;
+  }
+  if (phase === 'dose' && doseDragStartX !== null) {
+    const dx = e.clientX - doseDragStartX;
+    if (Math.abs(dx) > 36) {
+      doseDragStartX = null;
+      if (dx > 0) {
+        triggerScoopToCup();
+      } else {
+        triggerScoopToCanister();
+      }
+    }
+  }
 });
 
 const stopScanDrag = () => {
   scanDragging = false;
+  doseDragStartX = null;
 };
 canvas.addEventListener('pointerup', stopScanDrag);
 canvas.addEventListener('pointercancel', stopScanDrag);
@@ -179,9 +217,10 @@ function setPhase(next: GamePhase) {
   controlsLayer.classList.remove('hidden');
   scanHintEl.classList.add('hidden');
   espressoScene.setResultInspectMode(false);
+  pullAbortController?.abort();
+  pullAbortController = null;
   pumpHeld = false;
   tampHeld = false;
-  scoopHeld = false;
   grindHeld = false;
   sound.setGrinding(false);
   wdtCursor.active = false;
@@ -249,6 +288,7 @@ function setPhase(next: GamePhase) {
 }
 
 function startNewRound() {
+  cupBeanCount = 0;
   prep = {
     ...createDefaultPrep(),
     doseGrams: 0.0,
@@ -266,79 +306,144 @@ function startNewRound() {
   setPhase('dose');
 }
 
+function triggerScoopToCup() {
+  if (phase !== 'dose' || baristaStation.isTransferring()) return;
+  if (cupBeanCount >= 166) return;
+  // Realistic barista scoop (~6.5g = 50 beans, or a half-scoop ~2.6g = 20 beans when approaching 18g)
+  const beansToTarget = Math.round(18.0 / GRAMS_PER_BEAN) - cupBeanCount;
+  const batch =
+    beansToTarget > 0 && beansToTarget <= 26
+      ? Math.max(8, Math.min(24, beansToTarget + Math.round((Math.random() - 0.5) * 6)))
+      : Math.min(166 - cupBeanCount, 48 + Math.round((Math.random() - 0.5) * 6));
+  const started = baristaStation.startScoopTransfer(
+    'to_cup',
+    batch,
+    (delta) => {
+      setCupBeanCount(cupBeanCount + delta);
+      sound.playBeanClink();
+    },
+    () => syncDoseUI(),
+  );
+  if (started) {
+    haptic(12);
+    syncDoseUI();
+  }
+}
+
+function triggerScoopToCanister() {
+  if (phase !== 'dose' || baristaStation.isTransferring()) return;
+  if (cupBeanCount <= 0) return;
+  const batch = Math.min(cupBeanCount, cupBeanCount > 45 ? 34 : Math.max(8, Math.round(cupBeanCount * 0.45)));
+  const started = baristaStation.startScoopTransfer(
+    'to_canister',
+    batch,
+    (delta) => {
+      setCupBeanCount(cupBeanCount + delta);
+      sound.playBeanClink();
+    },
+    () => syncDoseUI(),
+  );
+  if (started) {
+    haptic(10);
+    syncDoseUI();
+  }
+}
+
 function renderDoseUI() {
   const inRange = prep.doseGrams >= 16.0 && prep.doseGrams <= 20.0;
   controlsLayer.innerHTML = `
     <div class="control-card compact">
       <div class="control-header">
-        <span class="control-title">Scoop &amp; Weigh Beans</span>
+        <span class="control-title">Scoop Canister ↔ Cup</span>
         <span class="control-readout" id="dose-val">${prep.doseGrams.toFixed(1)}g <small>/ 18.0g</small></span>
       </div>
+      <div class="control-hint">Tap or swipe right to scoop in · swipe left to scoop back</div>
       <div class="btn-row">
-        <button id="btn-scoop" class="primary-btn" type="button">Hold to Scoop</button>
-        <button id="btn-remove-bean" class="secondary-btn" type="button">-1 Bean</button>
+        <button id="btn-scoop-in" class="primary-btn" type="button">Scoop → Cup</button>
+        <button id="btn-scoop-back" class="secondary-btn" type="button">← Return</button>
+      </div>
+      <div class="nudge-row">
+        <button id="btn-bean-minus" class="micro-btn" type="button">−1 Bean</button>
+        <span class="nudge-label" id="bean-count-label">${cupBeanCount} beans</span>
+        <button id="btn-bean-plus" class="micro-btn" type="button">+1 Bean</button>
       </div>
       <button id="btn-next-grind" class="confirm-btn ${inRange ? '' : 'disabled'}" type="button" ${inRange ? '' : 'disabled'}>
-        ${inRange ? 'Pour Into Grinder →' : 'Scoop 16–20g to Continue'}
+        ${inRange ? 'Pour Into Grinder →' : 'Weigh 16–20g to Continue'}
       </button>
     </div>
   `;
 
-  const btnScoop = document.getElementById('btn-scoop') as HTMLButtonElement;
-  const btnRemove = document.getElementById('btn-remove-bean') as HTMLButtonElement;
-  const btnNext = document.getElementById('btn-next-grind') as HTMLButtonElement;
-
-  const stopScoop = () => {
-    scoopHeld = false;
-    btnScoop.classList.remove('pulling');
-    btnScoop.textContent = 'Hold to Scoop';
-  };
-
-  btnScoop.addEventListener('pointerdown', (e) => {
-    e.preventDefault();
+  document.getElementById('btn-scoop-in')?.addEventListener('click', () => {
     sound.unlock();
-    scoopHeld = true;
-    scoopBeanTimer = 0;
-    btnScoop.setPointerCapture(e.pointerId);
-    btnScoop.classList.add('pulling');
-    btnScoop.textContent = 'Scooping Beans…';
+    triggerScoopToCup();
   });
-  btnScoop.addEventListener('pointerup', stopScoop);
-  btnScoop.addEventListener('pointercancel', stopScoop);
 
-  btnRemove.addEventListener('click', () => {
+  document.getElementById('btn-scoop-back')?.addEventListener('click', () => {
     sound.unlock();
-    if (prep.doseGrams >= 0.2) {
-      prep.doseGrams = Math.max(0, Math.round((prep.doseGrams - 0.2) * 10) / 10);
+    triggerScoopToCanister();
+  });
+
+  document.getElementById('btn-bean-plus')?.addEventListener('click', () => {
+    sound.unlock();
+    if (cupBeanCount < 168) {
+      setCupBeanCount(cupBeanCount + 1);
+      baristaStation.triggerSingleBean(true);
       sound.playBeanClink();
-      syncDoseUI();
+      haptic(6);
     }
   });
 
-  btnNext.addEventListener('click', () => {
+  document.getElementById('btn-bean-minus')?.addEventListener('click', () => {
+    sound.unlock();
+    if (cupBeanCount > 0) {
+      setCupBeanCount(cupBeanCount - 1);
+      baristaStation.triggerSingleBean(false);
+      sound.playBeanClink();
+      haptic(6);
+    }
+  });
+
+  document.getElementById('btn-next-grind')?.addEventListener('click', () => {
     if (prep.doseGrams < 16.0 || prep.doseGrams > 20.0) return;
     sound.unlock();
     sound.playDialClick();
+    haptic(14);
     setPhase('grind');
   });
+
+  syncDoseUI();
 }
 
 function syncDoseUI() {
   const valEl = document.getElementById('dose-val');
+  const countEl = document.getElementById('bean-count-label');
+  const btnScoopIn = document.getElementById('btn-scoop-in') as HTMLButtonElement | null;
+  const btnScoopBack = document.getElementById('btn-scoop-back') as HTMLButtonElement | null;
   const btnNext = document.getElementById('btn-next-grind') as HTMLButtonElement | null;
   if (valEl) {
     valEl.innerHTML = `${prep.doseGrams.toFixed(1)}g <small>/ 18.0g</small>`;
     valEl.classList.toggle('sweet', Math.abs(prep.doseGrams - 18.0) <= 0.25);
   }
+  if (countEl) {
+    countEl.textContent = `${cupBeanCount} beans`;
+  }
+  const busy = baristaStation?.isTransferring() ?? false;
+  if (btnScoopIn) {
+    btnScoopIn.disabled = busy || cupBeanCount >= 166;
+    btnScoopIn.textContent = busy ? 'Scooping…' : 'Scoop → Cup';
+  }
+  if (btnScoopBack) {
+    btnScoopBack.disabled = busy || cupBeanCount <= 0;
+  }
   if (btnNext) {
     const inRange = prep.doseGrams >= 16.0 && prep.doseGrams <= 20.0;
-    btnNext.disabled = !inRange;
-    btnNext.classList.toggle('disabled', !inRange);
+    btnNext.disabled = !inRange || busy;
+    btnNext.classList.toggle('disabled', !inRange || busy);
     btnNext.textContent = inRange
       ? 'Pour Into Grinder →'
       : prep.doseGrams > 20.0
-        ? 'Over 20g — Remove Beans'
-        : 'Scoop 16–20g to Continue';
+        ? 'Over 20g — Return Beans'
+        : 'Weigh 16–20g to Continue';
   }
 }
 
@@ -448,8 +553,11 @@ function renderDistributeUI() {
     const clampedX = mag > 1 ? nx / mag : nx;
     const clampedY = mag > 1 ? ny / mag : ny;
 
-    wdtCursor.x = clampedX;
-    wdtCursor.y = clampedY;
+    // Counter-rotate swipe vector by portafilter's resting Y rotation (-0.45 rad) so WDT moves in screen space
+    const c = Math.cos(-0.45);
+    const s = Math.sin(-0.45);
+    wdtCursor.x = clampedX * c - clampedY * s;
+    wdtCursor.y = clampedX * s + clampedY * c;
 
     dot.style.opacity = '1';
     dot.style.left = `${((clampedX + 1) * 0.5) * 100}%`;
@@ -610,9 +718,13 @@ function renderPullUI() {
     }
   };
 
-  btnPull.addEventListener('pointerdown', startPump);
-  window.addEventListener('pointerup', stopPump);
-  window.addEventListener('pointercancel', stopPump);
+  pullAbortController?.abort();
+  pullAbortController = new AbortController();
+  const { signal } = pullAbortController;
+
+  btnPull.addEventListener('pointerdown', startPump, { signal });
+  window.addEventListener('pointerup', stopPump, { signal });
+  window.addEventListener('pointercancel', stopPump, { signal });
 }
 
 function updateTelemetryUI() {
@@ -647,19 +759,6 @@ function updateTampFrame(dt: number) {
 }
 
 function updateDoseAndGrindFrame(dt: number) {
-  if (phase === 'dose' && scoopHeld) {
-    if (prep.doseGrams < 21.5) {
-      // Smooth pouring rate: ~4.8 g/s so player can nail 18.0 g in ~3.7s
-      prep.doseGrams = Math.min(21.5, Math.round((prep.doseGrams + dt * 4.8) * 10) / 10);
-      syncDoseUI();
-      scoopBeanTimer -= dt;
-      if (scoopBeanTimer <= 0) {
-        scoopBeanTimer = 0.085;
-        baristaStation.triggerBeanDrop(3);
-        sound.playBeanClink();
-      }
-    }
-  }
   if (phase === 'grind' && grindHeld) {
     grindProgress = Math.min(1, grindProgress + dt * 0.42);
     const fill = document.getElementById('grind-prog-fill');
@@ -667,6 +766,7 @@ function updateDoseAndGrindFrame(dt: number) {
     if (grindProgress >= 1) {
       grindHeld = false;
       sound.setGrinding(false);
+      haptic(16);
       setPhase('distribute');
     }
   }
@@ -684,6 +784,9 @@ async function boot() {
     baristaStation = new BaristaStation(espressoScene.scene);
     espressoScene.ensureAnisotropyTangents();
 
+    loaderStatusEl.textContent = 'Warming shaders…';
+    await espressoScene.precompilePresets();
+
     setPhase('dose');
     espressoScene.snapCameraToPreset('dose');
     prepVisuals.snapToPhase('dose');
@@ -692,7 +795,7 @@ async function boot() {
     espressoScene.onFrame((dt, elapsed) => {
       updateDoseAndGrindFrame(dt);
       updateTampFrame(dt);
-      baristaStation.update(phase, prep, scoopHeld, grindHeld, grindProgress, dt, elapsed);
+      baristaStation.update(phase, prep, cupBeanCount, grindHeld, grindProgress, dt, elapsed);
       prepVisuals.update(phase, prep, grindProgress, wdtCursor, tampHeld, dt);
 
       if (phase === 'pull' || phase === 'result') {
@@ -710,34 +813,38 @@ async function boot() {
       debugSetState(state: string) {
         resultOverlay.classList.add('hidden');
         if (state === 'dose') {
-          prep = { ...createDefaultPrep(), doseGrams: 14.2, distribution: 0.18, tampPressure: 0 };
+          cupBeanCount = 110; // ~14.3g
+          prep = { ...createDefaultPrep(), doseGrams: 14.3, distribution: 0.18, tampPressure: 0 };
           grindProgress = 0;
           setPhase('dose');
-          scoopHeld = true;
-          baristaStation.triggerBeanDrop(8);
+          baristaStation.startScoopTransfer('to_cup', 28, () => {});
           espressoScene.snapCameraToPreset('dose');
           prepVisuals.snapToPhase('dose');
-          baristaStation.update('dose', prep, true, false, 0, 0.15, 2.0);
+          baristaStation.update('dose', prep, cupBeanCount, false, 0, 0.56, 2.0);
           prepVisuals.update('dose', prep, 0, wdtCursor, false, 0.016);
         } else if (state === 'grind') {
+          cupBeanCount = 138;
           prep = { ...createDefaultPrep(), doseGrams: 18.0, grindSetting: 3.5, distribution: 0.18 };
           setPhase('grind');
           grindProgress = 0.55;
           grindHeld = true;
           espressoScene.snapCameraToPreset('grind');
           prepVisuals.snapToPhase('grind');
-          baristaStation.update('grind', prep, false, true, 0.55, 0.016, 3.0);
+          baristaStation.update('grind', prep, cupBeanCount, true, 0.55, 0.016, 3.0);
           prepVisuals.update('grind', prep, 0.55, wdtCursor, false, 0.016);
-        } else if (state === 'distribute') {
-          prep = { ...createDefaultPrep(), doseGrams: 18.0, grindSetting: 3.5, distribution: 0.32 };
+        } else if (state === 'distribute' || state === 'distribute-silky') {
+          cupBeanCount = 138;
+          const dist = state === 'distribute-silky' ? 0.98 : 0.35;
+          prep = { ...createDefaultPrep(), doseGrams: 18.0, grindSetting: 3.5, distribution: dist };
           grindProgress = 1;
-          wdtCursor = { x: 0.35, y: 0.2, active: true };
+          wdtCursor = { x: 0.25, y: 0.15, active: true };
           setPhase('distribute');
           espressoScene.snapCameraToPreset('prep');
           prepVisuals.snapToPhase('distribute');
-          prepVisuals.update('distribute', prep, 1, wdtCursor, false, 0.016);
+          prepVisuals.update('distribute', prep, 1, wdtCursor, false, 0.5);
         } else if (state === 'tamp') {
-          prep = { ...createDefaultPrep(), doseGrams: 18.0, grindSetting: 3.5, distribution: 0.92 };
+          cupBeanCount = 138;
+          prep = { ...createDefaultPrep(), doseGrams: 18.0, grindSetting: 3.5, distribution: 0.96 };
           grindProgress = 1;
           setPhase('tamp');
           prep.tampPressure = 0.74;
@@ -793,8 +900,9 @@ async function boot() {
           prepVisuals.snapToPhase('pull');
           shot = createInitialShotState(prep);
           for (let i = 0; i < 550; i++) stepExtraction(shot, prep, true, 0.05); // 27.5s -> ~36g
+          for (let i = 0; i < 20; i++) stepExtraction(shot, prep, false, 0.05); // finish drips cleanly
           pumpHeld = false;
-          extractionVisuals.update(shot, 0.016, 27.5, espressoScene.basketWetnessUniform);
+          extractionVisuals.update(shot, 0.016, 28.5, espressoScene.basketWetnessUniform);
           setPhase('result');
           espressoScene.snapCameraToPreset('result');
         } else if (state === 'result-channeling') {
