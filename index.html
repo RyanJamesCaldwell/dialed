@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
+    />
+    <meta name="theme-color" content="#0e0b09" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <title>Dialed — Pull the Shot</title>
+    <link rel="stylesheet" href="/src/styles.css" />
+  </head>
+  <body>
+    <div id="app">
+      <canvas id="scene-canvas"></canvas>
+
+      <!-- Minimal Loading State -->
+      <div id="loader" class="loader">
+        <div class="loader-inner">
+          <div class="loader-mark">DIALED</div>
+          <div class="loader-bar"><div id="loader-fill" class="loader-fill"></div></div>
+          <div id="loader-status" class="loader-status">Warming group head…</div>
+        </div>
+      </div>
+
+      <!-- Portrait Lock Overlay (shown only on short landscape phones) -->
+      <div id="landscape-guard" class="landscape-guard" aria-hidden="true">
+        <div class="landscape-card">
+          <div class="landscape-icon">↻</div>
+          <div class="landscape-title">Rotate to Portrait</div>
+          <div class="landscape-sub">Dialed is designed for one-handed portrait play.</div>
+        </div>
+      </div>
+
+      <!-- Top Bar -->
+      <header id="top-bar" class="top-bar">
+        <div class="brand">
+          <span class="brand-name">DIALED</span>
+          <span id="phase-pill" class="phase-pill">READY</span>
+        </div>
+        <div class="top-controls">
+          <button id="btn-quality" class="pill-btn" type="button" aria-label="Toggle graphics quality">
+            HQ
+          </button>
+          <button id="btn-mute" class="pill-btn" type="button" aria-label="Toggle sound">
+            SFX
+          </button>
+        </div>
+      </header>
+
+      <!-- Step Progress Dots -->
+      <div id="step-dots" class="step-dots" aria-label="Shot steps">
+        <span class="dot active" data-step="dose"></span>
+        <span class="dot" data-step="grind"></span>
+        <span class="dot" data-step="distribute"></span>
+        <span class="dot" data-step="tamp"></span>
+        <span class="dot" data-step="pull"></span>
+      </div>
+
+      <!-- Live Telemetry (Scale & Timer) -->
+      <div id="telemetry" class="telemetry hidden">
+        <div class="tele-cell">
+          <span class="tele-label">TIME</span>
+          <span id="tele-time" class="tele-value">00.0<small>s</small></span>
+        </div>
+        <div class="tele-divider"></div>
+        <div class="tele-cell">
+          <span class="tele-label">YIELD</span>
+          <span id="tele-weight" class="tele-value">00.0<small>g</small></span>
+        </div>
+        <div class="tele-divider"></div>
+        <div class="tele-cell">
+          <span class="tele-label">FLOW</span>
+          <span id="tele-flow" class="tele-value">0.0<small>g/s</small></span>
+        </div>
+      </div>
+
+      <!-- Dynamic Interactive Controls Footer -->
+      <main id="controls-layer" class="controls-layer"></main>
+
+      <!-- Result Card Overlay -->
+      <section id="result-overlay" class="result-overlay hidden" aria-live="polite"></section>
+    </div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
