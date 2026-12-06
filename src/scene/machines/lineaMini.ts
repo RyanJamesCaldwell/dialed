@@ -152,9 +152,9 @@ export function createLineaMiniRig(): MachineRig {
   groupBridge.position.set(0, 0.165, -0.042);
   root.add(groupBridge);
 
-  // ICONIC HORIZONTAL TOP BREW PADDLE (mounted in the center of the stepped brow above the group)
+  // ICONIC WIDE HORIZONTAL TOP BREW PADDLE (mounted in the center of the stepped brow above the group)
   const paddleEscutcheon = new THREE.Mesh(
-    new RoundedBoxGeometry(0.068, 0.012, 0.016, 2, 0.002),
+    new RoundedBoxGeometry(0.114, 0.013, 0.018, 2, 0.002),
     matteBlack,
   );
   paddleEscutcheon.position.set(0, 0.218, 0.022);
@@ -163,17 +163,17 @@ export function createLineaMiniRig(): MachineRig {
   const brewPaddlePivot = new THREE.Group();
   brewPaddlePivot.position.set(0, 0.218, 0.022);
 
-  const paddleShaft = new THREE.Mesh(new THREE.CylinderGeometry(0.006, 0.006, 0.018, 20), chrome);
+  const paddleShaft = new THREE.Mesh(new THREE.CylinderGeometry(0.0065, 0.0065, 0.018, 20), chrome);
   paddleShaft.position.y = 0.003;
   brewPaddlePivot.add(paddleShaft);
 
-  // Horizontal sweeping arm with walnut fingertip tab extending forward
-  const paddleArm = new THREE.Mesh(new RoundedBoxGeometry(0.012, 0.0065, 0.042, 2, 0.002), chrome);
+  // Wide horizontal La Marzocco spatula-style blade + broad walnut fingertip paddle
+  const paddleArm = new THREE.Mesh(new RoundedBoxGeometry(0.028, 0.006, 0.044, 2, 0.002), chrome);
   paddleArm.position.set(0, 0.002, 0.022);
   brewPaddlePivot.add(paddleArm);
 
-  const paddleHandle = new THREE.Mesh(new RoundedBoxGeometry(0.018, 0.011, 0.022, 3, 0.003), walnut);
-  paddleHandle.position.set(0, 0.002, 0.044);
+  const paddleHandle = new THREE.Mesh(new RoundedBoxGeometry(0.048, 0.011, 0.024, 3, 0.0035), walnut);
+  paddleHandle.position.set(0, 0.002, 0.045);
   brewPaddlePivot.add(paddleHandle);
   root.add(brewPaddlePivot);
 
@@ -247,9 +247,19 @@ export function createLineaMiniRig(): MachineRig {
     new THREE.Vector3(-0.126, 0.034, 0.026),
   ]);
   const steamPipe = new THREE.Mesh(new THREE.TubeGeometry(steamCurve, 28, 0.0045, 16, false), chrome);
-  const steamSleeve = new THREE.Mesh(new THREE.CylinderGeometry(0.006, 0.006, 0.032, 18), matteBlack);
-  steamSleeve.position.set(-0.134, 0.112, -0.012);
-  steamSleeve.rotation.x = 0.42;
+  // Coaxial rubber burn-guard sleeve aligned strictly along the steam wand tangent
+  const steamSleeve = new THREE.Mesh(new THREE.CylinderGeometry(0.0062, 0.0062, 0.032, 18), matteBlack);
+  const sleevePos = steamCurve.getPointAt(0.36);
+  const sleeveTan = steamCurve.getTangentAt(0.36).normalize();
+  steamSleeve.position.copy(sleevePos);
+  steamSleeve.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), sleeveTan);
+
+  // Flared 4-hole steam nozzle tip aligned at the end of the wand
+  const steamTip = new THREE.Mesh(new THREE.CylinderGeometry(0.0048, 0.0066, 0.012, 16), chrome);
+  const tipPos = steamCurve.getPointAt(1.0);
+  const tipTan = steamCurve.getTangentAt(1.0).normalize();
+  steamTip.position.copy(tipPos);
+  steamTip.quaternion.setFromUnitVectors(new THREE.Vector3(0, -1, 0), tipTan);
 
   const waterCurve = new THREE.CatmullRomCurve3([
     new THREE.Vector3(0.128, 0.184, -0.042),
@@ -257,7 +267,7 @@ export function createLineaMiniRig(): MachineRig {
     new THREE.Vector3(0.128, 0.094, -0.004),
   ]);
   const waterSpout = new THREE.Mesh(new THREE.TubeGeometry(waterCurve, 20, 0.0042, 16, false), chrome);
-  root.add(rotaryKnobs, chromeFittings, steamPipe, steamSleeve, waterSpout);
+  root.add(rotaryKnobs, chromeFittings, steamPipe, steamSleeve, steamTip, waterSpout);
 
   // Dual live-needle dark-dial gauges mounted cleanly on the brushed stainless front apron
   const brewGauge = createAnalogGauge({

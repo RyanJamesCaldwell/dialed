@@ -205,9 +205,20 @@ export function createE61BiancaRig(): MachineRig {
     new THREE.Vector3(-0.124, 0.036, 0.025),
   ]);
   const steamPipe = new THREE.Mesh(new THREE.TubeGeometry(steamCurve, 28, 0.0046, 16, false), chrome);
-  const steamSleeve = new THREE.Mesh(new THREE.CylinderGeometry(0.0062, 0.0062, 0.034, 18), matteBlack);
-  steamSleeve.position.set(-0.13, 0.115, -0.02);
-  steamSleeve.rotation.x = 0.42;
+  // Coaxial rubber burn-guard sleeve aligned strictly along the steam wand tangent
+  const steamSleeve = new THREE.Mesh(new THREE.CylinderGeometry(0.0062, 0.0062, 0.032, 18), matteBlack);
+  const sleevePos = steamCurve.getPointAt(0.36);
+  const sleeveTan = steamCurve.getTangentAt(0.36).normalize();
+  steamSleeve.position.copy(sleevePos);
+  steamSleeve.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), sleeveTan);
+
+  // Flared 4-hole steam nozzle tip aligned at the end of the wand
+  const steamTip = new THREE.Mesh(new THREE.CylinderGeometry(0.0048, 0.0066, 0.012, 16), chrome);
+  const tipPos = steamCurve.getPointAt(1.0);
+  const tipTan = steamCurve.getTangentAt(1.0).normalize();
+  steamTip.position.copy(tipPos);
+  steamTip.quaternion.setFromUnitVectors(new THREE.Vector3(0, -1, 0), tipTan);
+  root.add(steamTip);
 
   const waterCurve = new THREE.CatmullRomCurve3([
     new THREE.Vector3(0.125, 0.185, -0.055),

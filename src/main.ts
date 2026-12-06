@@ -356,6 +356,10 @@ function setPhase(next: GamePhase) {
       extractionVisuals.reset();
       espressoScene.updateBasketFloor(0, prep.distribution, 0, prep.tiltAngleRad);
       espressoScene.updateScaleDisplay(0, 0, true);
+      lastTeleTime = '';
+      lastTeleWeight = '';
+      lastTeleFlow = '';
+      updateTelemetryUI();
       telemetryEl.classList.remove('hidden');
       renderPullUI();
       break;
@@ -403,6 +407,10 @@ function startNewRound() {
   extractionVisuals.reset();
   espressoScene.updateBasketFloor(0, prep.distribution, 0, prep.tiltAngleRad);
   espressoScene.updateScaleDisplay(0, 0, true);
+  lastTeleTime = '';
+  lastTeleWeight = '';
+  lastTeleFlow = '';
+  updateTelemetryUI();
   setPhase('dose');
 }
 
@@ -1179,6 +1187,11 @@ async function boot() {
           pumpHeld = true;
           prepVisuals.update('pull', prep, 1, wdtCursor, false, 0.016);
           syncDebugPullVisuals(14.0);
+        } else if (state === 'pull-ready') {
+          pumpHeld = false;
+          setPhase('pull');
+          espressoScene.snapCameraToPreset('pull');
+          prepVisuals.snapToPhase('pull');
         } else if (state === 'overview') {
           prep = { ...createDefaultPrep(), machineId };
           grindProgress = 1;

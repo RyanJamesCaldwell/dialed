@@ -9,7 +9,6 @@ import {
   createMatteCeramicMaterial,
   createRectContactShadowMaterial,
   createRoastedBeanMaterial,
-  createSmokedGlassMaterial,
   createWalnutMaterial,
 } from './materials';
 import type { GamePhase } from './PrepVisuals';
@@ -487,7 +486,6 @@ export class BaristaStation {
 
   private buildAirtightCanister(): void {
     const matteBlack = createMatteBlackBodyMaterial();
-    const smokedGlass = createSmokedGlassMaterial();
     const chrome = createChromeMaterial();
     const contactShadowMat = createContactShadowMaterial();
     const canister = new THREE.Group();
@@ -506,33 +504,29 @@ export class BaristaStation {
     base.receiveShadow = true;
     canister.add(base);
 
-    // Smoked glass cylindrical body
-    const glassWall = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.0435, 0.0435, 0.095, 44, 1, true),
-      smokedGlass,
+    // Opaque matte-black powder-coated airtight vacuum canister wall (Fellow Atmos style)
+    const canisterWallMat = matteBlack.clone();
+    canisterWallMat.side = THREE.DoubleSide;
+    const canisterWall = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.0438, 0.0442, 0.097, 44, 1, true),
+      canisterWallMat,
     );
-    glassWall.position.y = 0.063;
-    canister.add(glassWall);
+    canisterWall.position.y = 0.064;
+    canisterWall.receiveShadow = true;
+    canister.add(canisterWall);
 
-    // Clean dark glass top rim/lip seating the chrome sealing ring so it never floats
-    const darkGlassLip = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.0437, 0.0437, 0.0048, 44, 1, true),
-      new THREE.MeshPhysicalMaterial({
-        color: 0x0d0907,
-        roughness: 0.14,
-        metalness: 0.08,
-        clearcoat: 0.9,
-        clearcoatRoughness: 0.08,
-        side: THREE.DoubleSide,
-      }),
+    // Subtle recessed machined accent band near top of opaque canister
+    const accentBand = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.0441, 0.0441, 0.0045, 44, 1, true),
+      chrome,
     );
-    darkGlassLip.position.y = 0.1088;
-    canister.add(darkGlassLip);
+    accentBand.position.y = 0.104;
+    canister.add(accentBand);
 
     // Upper stainless sealing rim
-    const rim = new THREE.Mesh(new THREE.TorusGeometry(0.0435, 0.0018, 12, 48), chrome);
+    const rim = new THREE.Mesh(new THREE.TorusGeometry(0.0438, 0.0019, 12, 48), chrome);
     rim.rotation.x = Math.PI / 2;
-    rim.position.y = 0.111;
+    rim.position.y = 0.112;
     canister.add(rim);
 
     // Dark roasted-coffee-textured inner mass cylinder+dome slightly inset inside the smoked glass
