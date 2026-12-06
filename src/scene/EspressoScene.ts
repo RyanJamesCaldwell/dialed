@@ -553,10 +553,31 @@ export class EspressoScene {
     this.camera.updateProjectionMatrix();
   }
 
+  private tangentsPrepared = false;
+
+  ensureAnisotropyTangents(): void {
+    this.scene.traverse((obj) => {
+      const mesh = obj as THREE.Mesh;
+      if (!mesh.isMesh || !mesh.geometry) return;
+      const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+      const needsTangent = mats.some((m) => m && 'anisotropy' in m && Number((m as any).anisotropy) > 0);
+      if (!needsTangent) return;
+      const geo = mesh.geometry;
+      if (!geo.attributes.tangent && geo.index && geo.attributes.position && geo.attributes.normal && geo.attributes.uv) {
+        geo.computeTangents();
+      }
+    });
+  }
+
   private startLoop(): void {
     const tick = (now: number) => {
       if (this.disposed) return;
       this.rafId = requestAnimationFrame(tick);
+
+      if (!this.tangentsPrepared) {
+        this.ensureAnisotropyTangents();
+        this.tangentsPrepared = true;
+      }
 
       const dt = Math.min((now - this.lastTime) / 1000, 0.05);
       this.lastTime = now;
@@ -584,7 +605,13 @@ export class EspressoScene {
       }
 
       if (this.postProcessing && this.quality === 'high') {
-        this.postProcessing.render();
+        try {
+          this.postProcessing.render();
+        } catch (err) {
+          console.warn('PostProcessing render failed, falling back to direct render:', err);
+          this.postProcessing = null;
+          this.renderer.render(this.scene, this.camera);
+        }
       } else {
         this.renderer.render(this.scene, this.camera);
       }

@@ -555,6 +555,7 @@ async function boot() {
 
     extractionVisuals = new ExtractionVisuals(espressoScene.scene);
     prepVisuals = new PrepVisuals(espressoScene.portafilterGroup);
+    espressoScene.ensureAnisotropyTangents();
 
     setPhase('dose');
     espressoScene.updateScaleDisplay(prep.doseGrams, 0);
