@@ -115,11 +115,11 @@ export class BaristaStation {
 
   // Counter surface y = -0.025 (matching EspressoScene counter top)
   static readonly COUNTER_Y = -0.025;
-  static readonly CANISTER_POS = new THREE.Vector3(-0.345, -0.025, 0.018);
-  static readonly SCALE_POS = new THREE.Vector3(-0.232, -0.025, 0.048);
-  static readonly GRINDER_POS = new THREE.Vector3(-0.15, -0.025, -0.068);
-  // Portafilter seat position directly beneath the grinder chute (clear of grinder body)
-  static readonly GRINDER_FORK_WORLD = new THREE.Vector3(-0.15, 0.022, 0.034);
+  static readonly CANISTER_POS = new THREE.Vector3(-0.468, -0.025, 0.018);
+  static readonly SCALE_POS = new THREE.Vector3(-0.355, -0.025, 0.048);
+  static readonly GRINDER_POS = new THREE.Vector3(-0.245, -0.025, -0.068);
+  // Portafilter seat position directly beneath the grinder chute (clear of grinder body & steam wand)
+  static readonly GRINDER_FORK_WORLD = new THREE.Vector3(-0.245, 0.022, 0.034);
 
   private beanGeo: THREE.BufferGeometry;
   private beanMat: THREE.Material;

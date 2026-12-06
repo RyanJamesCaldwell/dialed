@@ -41,6 +41,7 @@ export function renderResultCard(
   grade: ShotGrade,
   shot: ShotState,
   onPullAnother: () => void,
+  onToggleInspect?: (inspecting: boolean) => void,
 ): void {
   const tierClass =
     grade.score >= 90
@@ -52,22 +53,18 @@ export function renderResultCard(
           : 'tier-sink';
 
   container.innerHTML = `
-    <div class="result-card">
+    <div class="result-card" id="result-card-sheet">
       <div class="result-top">
-        <div class="result-brand">DIALED · SINGLE SHOT</div>
-        <div class="result-tier ${tierClass}">${grade.tier}</div>
-      </div>
-
-      <div class="result-score-row">
-        <div class="result-score">${grade.score}</div>
-        <div class="result-score-meta">
-          <span class="result-out-of">/ 100</span>
-          ${
-            grade.channeled && grade.channelClockText
-              ? `<span class="result-flag">Channeled · ${grade.channelClockText}</span>`
-              : `<span class="result-flag clean">Clean Extraction</span>`
-          }
+        <div class="result-score-inline">
+          <span class="result-score">${grade.score}</span>
+          <span class="result-out-of">/100</span>
+          <span class="result-tier ${tierClass}">${grade.tier}</span>
         </div>
+        ${
+          grade.channeled && grade.channelClockText
+            ? `<span class="result-flag">Channeled · ${grade.channelClockText}</span>`
+            : `<span class="result-flag clean">Clean Pull</span>`
+        }
       </div>
 
       <p class="result-verdict">“${grade.verdict}”</p>
@@ -75,7 +72,7 @@ export function renderResultCard(
       <div class="result-stats">
         <div class="stat-box">
           <span class="stat-k">DOSE → YIELD</span>
-          <span class="stat-v">${grade.doseGrams.toFixed(1)}g → ${grade.yieldGrams.toFixed(1)}g</span>
+          <span class="stat-v">${grade.doseGrams.toFixed(1)}→${grade.yieldGrams.toFixed(1)}g</span>
         </div>
         <div class="stat-box">
           <span class="stat-k">TIME</span>
@@ -87,7 +84,7 @@ export function renderResultCard(
         </div>
       </div>
 
-      <div class="sparkline-wrap">
+      <div class="sparkline-wrap compact">
         <div class="sparkline-label">
           <span>FLOW PROFILE</span>
           <span>TARGET 1:2 · 25–30s</span>
@@ -95,33 +92,43 @@ export function renderResultCard(
         ${buildFlowSparkline(shot)}
       </div>
 
-      <div class="breakdown-grid">
-        <div class="bd-item">
-          <div class="bd-head"><span>Ratio</span><span>${grade.breakdown.ratio}</span></div>
-          <div class="bd-bar"><div style="width:${grade.breakdown.ratio}%"></div></div>
-        </div>
-        <div class="bd-item">
-          <div class="bd-head"><span>Timing</span><span>${grade.breakdown.time}</span></div>
-          <div class="bd-bar"><div style="width:${grade.breakdown.time}%"></div></div>
-        </div>
-        <div class="bd-item">
-          <div class="bd-head"><span>Evenness</span><span>${grade.breakdown.evenness}</span></div>
-          <div class="bd-bar"><div style="width:${grade.breakdown.evenness}%"></div></div>
-        </div>
-        <div class="bd-item">
-          <div class="bd-head"><span>Balance</span><span>${grade.breakdown.extraction}</span></div>
-          <div class="bd-bar"><div style="width:${grade.breakdown.extraction}%"></div></div>
-        </div>
+      <div class="result-actions">
+        <button id="btn-inspect-shot" class="secondary-btn" type="button">Inspect Cup</button>
+        <button id="btn-pull-another" class="primary-btn" type="button">Pull Another</button>
       </div>
-
-      <button id="btn-pull-another" class="primary-btn" type="button">Pull Another Shot</button>
+    </div>
+    <div class="inspect-bar hidden" id="inspect-bar">
+      <button id="btn-show-score" class="secondary-btn" type="button">Show Score (${grade.score})</button>
+      <button id="btn-inspect-pull-another" class="primary-btn" type="button">Pull Another</button>
     </div>
   `;
 
   container.classList.remove('hidden');
-  const btn = document.getElementById('btn-pull-another');
-  btn?.addEventListener('click', () => {
+  const cardSheet = document.getElementById('result-card-sheet')!;
+  const inspectBar = document.getElementById('inspect-bar')!;
+  const btnInspect = document.getElementById('btn-inspect-shot');
+  const btnShowScore = document.getElementById('btn-show-score');
+  const btnPull = document.getElementById('btn-pull-another');
+  const btnInspectPull = document.getElementById('btn-inspect-pull-another');
+
+  btnInspect?.addEventListener('click', () => {
+    cardSheet.classList.add('hidden');
+    inspectBar.classList.remove('hidden');
+    onToggleInspect?.(true);
+  });
+
+  btnShowScore?.addEventListener('click', () => {
+    inspectBar.classList.add('hidden');
+    cardSheet.classList.remove('hidden');
+    onToggleInspect?.(false);
+  });
+
+  const handleReset = () => {
+    onToggleInspect?.(false);
     container.classList.add('hidden');
     onPullAnother();
-  });
+  };
+
+  btnPull?.addEventListener('click', handleReset);
+  btnInspectPull?.addEventListener('click', handleReset);
 }

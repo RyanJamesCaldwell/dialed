@@ -41,6 +41,9 @@
           <span id="phase-pill" class="phase-pill">READY</span>
         </div>
         <div class="top-controls">
+          <button id="btn-overview" class="pill-btn" type="button" aria-label="Scan full espresso bar">
+            BAR
+          </button>
           <button id="btn-quality" class="pill-btn" type="button" aria-label="Toggle graphics quality">
             HQ
           </button>
@@ -49,6 +52,9 @@
           </button>
         </div>
       </header>
+
+      <!-- Subtle Drag-to-Scan Hint Pill (shown in BAR overview or Shot Inspect mode) -->
+      <div id="scan-hint" class="scan-hint hidden">DRAG TO SCAN BAR · TAP BAR TO RETURN</div>
 
       <!-- Step Progress Dots -->
       <div id="step-dots" class="step-dots" aria-label="Shot steps">

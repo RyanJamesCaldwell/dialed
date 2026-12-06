@@ -155,28 +155,28 @@ function createCremaMaterial() {
     .mul(uImpactIntensity)
     .mul(0.18);
 
-  const darkTiger = vec3(0.055, 0.018, 0.004);
-  const richHazelnut = vec3(0.24, 0.105, 0.026);
-  const goldenCream = vec3(0.44, 0.23, 0.072);
-  const paleBlond = vec3(0.68, 0.50, 0.28);
+  const darkTiger = vec3(0.028, 0.009, 0.002);
+  const richHazelnut = vec3(0.165, 0.064, 0.015);
+  const goldenCream = vec3(0.32, 0.155, 0.042);
+  const paleBlond = vec3(0.52, 0.34, 0.15);
 
-  const band = clamp(marble1.mul(0.68).add(marble2.mul(0.32)).add(ripple), 0.0, 1.0);
-  const cremaBase = mix(darkTiger, richHazelnut, smoothstep(0.20, 0.62, band));
-  const cremaHighlight = mix(cremaBase, goldenCream, smoothstep(0.60, 0.88, band));
+  const band = clamp(marble1.mul(0.62).add(marble2.mul(0.38)).add(ripple), 0.0, 1.0);
+  const cremaBase = mix(darkTiger, richHazelnut, smoothstep(0.28, 0.62, band));
+  const cremaHighlight = mix(cremaBase, goldenCream, smoothstep(0.62, 0.86, band));
 
   // Center impact brightens slightly with aerated golden microfoam; edges darken subtly (meniscus)
-  const centerFoam = smoothstep(0.34, 0.0, r).mul(uImpactIntensity).mul(0.35);
-  const blondMix = smoothstep(0.58, 1.0, uColorProgress).mul(0.65);
-  const richMix = mix(paleBlond, cremaHighlight, clamp(uRichness, 0.18, 1.0));
+  const centerFoam = smoothstep(0.32, 0.0, r).mul(uImpactIntensity).mul(0.28);
+  const blondMix = smoothstep(0.76, 1.0, uColorProgress).mul(0.45);
+  const richMix = mix(paleBlond, cremaHighlight, clamp(uRichness, 0.25, 1.0));
   const finalCol = mix(richMix, paleBlond, blondMix.max(centerFoam))
-    .mul(float(0.92).add(microFoam.mul(0.14)))
-    .mul(mix(float(1.0), float(0.68), smoothstep(0.76, 1.0, r)));
+    .mul(float(0.86).add(microFoam.mul(0.22)))
+    .mul(mix(float(1.0), float(0.62), smoothstep(0.72, 1.0, r)));
 
   mat.colorNode = finalCol;
-  mat.roughnessNode = mix(float(0.42), float(0.24), uImpactIntensity.mul(smoothstep(0.5, 0.0, r)));
-  mat.metalnessNode = float(0.01);
-  mat.clearcoat = 0.28;
-  mat.clearcoatRoughness = 0.24;
+  mat.roughnessNode = mix(float(0.54), float(0.34), uImpactIntensity.mul(smoothstep(0.5, 0.0, r)));
+  mat.metalnessNode = float(0.0);
+  mat.clearcoat = 0.14;
+  mat.clearcoatRoughness = 0.34;
 
   return {
     material: mat,

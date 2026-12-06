@@ -17,8 +17,10 @@ const canvas = document.getElementById('scene-canvas') as HTMLCanvasElement;
 const loaderEl = document.getElementById('loader') as HTMLDivElement;
 const loaderFillEl = document.getElementById('loader-fill') as HTMLDivElement;
 const loaderStatusEl = document.getElementById('loader-status') as HTMLDivElement;
+const btnOverview = document.getElementById('btn-overview') as HTMLButtonElement;
 const btnQuality = document.getElementById('btn-quality') as HTMLButtonElement;
 const btnMute = document.getElementById('btn-mute') as HTMLButtonElement;
+const scanHintEl = document.getElementById('scan-hint') as HTMLDivElement;
 const phasePill = document.getElementById('phase-pill') as HTMLSpanElement;
 const stepDots = Array.from(document.querySelectorAll<HTMLSpanElement>('#step-dots .dot'));
 const telemetryEl = document.getElementById('telemetry') as HTMLDivElement;
@@ -74,6 +76,75 @@ function syncQualityButton(tier: QualityTier) {
 }
 syncQualityButton(espressoScene.quality);
 
+let overviewActive = false;
+let resultInspecting = false;
+
+function cameraPresetForPhase(p: GamePhase) {
+  if (p === 'dose') return 'dose' as const;
+  if (p === 'grind') return 'grind' as const;
+  if (p === 'distribute' || p === 'tamp') return 'prep' as const;
+  if (p === 'result') return 'result' as const;
+  return 'pull' as const;
+}
+
+function setOverviewMode(active: boolean) {
+  overviewActive = active;
+  btnOverview.classList.toggle('active', active);
+  btnOverview.textContent = active ? 'BACK' : 'BAR';
+  controlsLayer.classList.toggle('hidden', active);
+  if (phase === 'result') {
+    resultOverlay.classList.toggle('hidden', active);
+  }
+  if (active) {
+    telemetryEl.classList.add('hidden');
+    scanHintEl.textContent = 'DRAG TO SCAN WORKSTATION · TAP BACK TO RETURN';
+    scanHintEl.classList.remove('hidden');
+    espressoScene.setCameraPreset('overview');
+  } else {
+    scanHintEl.classList.add('hidden');
+    if (phase === 'pull') telemetryEl.classList.remove('hidden');
+    if (phase === 'result' && resultInspecting) {
+      scanHintEl.textContent = 'DRAG TO ORBIT ESPRESSO GLASS';
+      scanHintEl.classList.remove('hidden');
+    }
+    espressoScene.setCameraPreset(cameraPresetForPhase(phase));
+  }
+}
+
+btnOverview.addEventListener('click', () => {
+  sound.unlock();
+  setOverviewMode(!overviewActive);
+});
+
+// Touch / pointer drag on the 3D canvas scans the workstation (BAR mode) or orbits the poured espresso (Result mode)
+let scanDragging = false;
+let scanLastX = 0;
+let scanLastY = 0;
+
+canvas.addEventListener('pointerdown', (e) => {
+  const mode = espressoScene.getCameraPreset();
+  if (mode !== 'overview' && mode !== 'result') return;
+  scanDragging = true;
+  scanLastX = e.clientX;
+  scanLastY = e.clientY;
+  canvas.setPointerCapture(e.pointerId);
+});
+
+canvas.addEventListener('pointermove', (e) => {
+  if (!scanDragging) return;
+  const dx = e.clientX - scanLastX;
+  const dy = e.clientY - scanLastY;
+  scanLastX = e.clientX;
+  scanLastY = e.clientY;
+  espressoScene.addScanDelta(dx, dy);
+});
+
+const stopScanDrag = () => {
+  scanDragging = false;
+};
+canvas.addEventListener('pointerup', stopScanDrag);
+canvas.addEventListener('pointercancel', stopScanDrag);
+
 btnQuality.addEventListener('click', () => {
   const next: QualityTier = espressoScene.quality === 'high' ? 'low' : 'high';
   espressoScene.setQuality(next);
@@ -101,6 +172,13 @@ function syncStepDots() {
 function setPhase(next: GamePhase) {
   phase = next;
   syncStepDots();
+  overviewActive = false;
+  resultInspecting = false;
+  btnOverview.classList.remove('active');
+  btnOverview.textContent = 'BAR';
+  controlsLayer.classList.remove('hidden');
+  scanHintEl.classList.add('hidden');
+  espressoScene.setResultInspectMode(false);
   pumpHeld = false;
   tampHeld = false;
   scoopHeld = false;
@@ -108,17 +186,11 @@ function setPhase(next: GamePhase) {
   sound.setGrinding(false);
   wdtCursor.active = false;
 
-  if (next === 'dose') {
-    espressoScene.setCameraPreset('dose');
-    telemetryEl.classList.add('hidden');
-  } else if (next === 'grind') {
-    espressoScene.setCameraPreset('grind');
-    telemetryEl.classList.add('hidden');
-  } else if (next === 'distribute' || next === 'tamp') {
-    espressoScene.setCameraPreset('prep');
-    telemetryEl.classList.add('hidden');
-  } else {
+  if (next === 'pull') {
     espressoScene.setCameraPreset('pull');
+  } else {
+    telemetryEl.classList.add('hidden');
+    espressoScene.setCameraPreset(cameraPresetForPhase(next));
   }
 
   switch (next) {
@@ -159,8 +231,18 @@ function setPhase(next: GamePhase) {
       phasePill.textContent = 'GRADED';
       sound.silenceExtraction();
       controlsLayer.innerHTML = '';
+      telemetryEl.classList.add('hidden');
       const grade = gradeShot(shot, prep);
-      renderResultCard(resultOverlay, grade, shot, startNewRound);
+      renderResultCard(resultOverlay, grade, shot, startNewRound, (inspecting) => {
+        resultInspecting = inspecting;
+        espressoScene.setResultInspectMode(inspecting);
+        if (inspecting) {
+          scanHintEl.textContent = 'DRAG TO ORBIT ESPRESSO GLASS';
+          scanHintEl.classList.remove('hidden');
+        } else {
+          scanHintEl.classList.add('hidden');
+        }
+      });
       break;
     }
   }
@@ -695,16 +777,26 @@ async function boot() {
           prepVisuals.update('pull', prep, 1, wdtCursor, false, 0.016);
           extractionVisuals.update(shot, 0.016, 14.0, espressoScene.basketWetnessUniform);
           updateTelemetryUI();
+        } else if (state === 'overview') {
+          prep = createDefaultPrep();
+          grindProgress = 1;
+          setPhase('pull');
+          prepVisuals.snapToPhase('pull');
+          shot = createInitialShotState(prep);
+          for (let i = 0; i < 420; i++) stepExtraction(shot, prep, true, 0.05);
+          extractionVisuals.update(shot, 0.016, 21.0, espressoScene.basketWetnessUniform);
+          setOverviewMode(true);
+          espressoScene.snapCameraToPreset('overview');
         } else if (state === 'result-good') {
           prep = createDefaultPrep();
           grindProgress = 1;
-          espressoScene.snapCameraToPreset('pull');
           prepVisuals.snapToPhase('pull');
           shot = createInitialShotState(prep);
           for (let i = 0; i < 550; i++) stepExtraction(shot, prep, true, 0.05); // 27.5s -> ~36g
           pumpHeld = false;
           extractionVisuals.update(shot, 0.016, 27.5, espressoScene.basketWetnessUniform);
           setPhase('result');
+          espressoScene.snapCameraToPreset('result');
         } else if (state === 'result-channeling') {
           prep = {
             ...createDefaultPrep(),
