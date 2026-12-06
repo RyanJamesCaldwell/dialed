@@ -23,6 +23,29 @@ interface GroundClump {
 }
 
 /**
+ * Single pre-deformed low-poly organic coffee clump geometry (watertight deterministic perturbation).
+ */
+function createOrganicClumpGeometry(radius = 0.00125): THREE.BufferGeometry {
+  const geo = new THREE.IcosahedronGeometry(radius, 1);
+  const pos = geo.getAttribute('position') as THREE.BufferAttribute;
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i);
+    const y = pos.getY(i);
+    const z = pos.getZ(i);
+    const invR = 1 / (Math.hypot(x, y, z) || 1);
+    const nx = x * invR;
+    const ny = y * invR;
+    const nz = z * invR;
+    const n1 = Math.sin(nx * 5.7 + ny * 3.1) * Math.cos(nz * 4.9 - nx * 2.3);
+    const n2 = Math.sin(ny * 8.3 - nz * 6.1) * Math.cos(nx * 7.2 + ny * 4.4);
+    const disp = 1.0 + n1 * 0.24 + n2 * 0.11;
+    pos.setXYZ(i, x * disp, y * disp * 0.82, z * disp);
+  }
+  geo.computeVertexNormals();
+  return geo;
+}
+
+/**
  * 3D prep station visuals attached to the portafilter:
  * - Dynamic dark-roast coffee grounds mound + 200 instanced 3D micro-clumps/particles inside the 58mm basket
  *   (empty during Dose, fills progressively while grinding, breaks up during WDT, compacts on Tamp)
@@ -45,6 +68,8 @@ export class PrepVisuals {
 
   private clumpMesh: THREE.InstancedMesh;
   private clumps: GroundClump[] = [];
+  private lastVisibleClumps = 0;
+  private readonly zeroMatrix = new THREE.Matrix4().makeScale(0, 0, 0);
   private flickNeedlesGroup = new THREE.Group();
   private flickDeploy = 0;
   private dummy = new THREE.Object3D();
@@ -52,6 +77,13 @@ export class PrepVisuals {
   private portafilterGroup: THREE.Group;
   private currentPos = new THREE.Vector3(0, -0.136, 0.13);
   private currentRotY = -0.45;
+  private readonly grindTargetPos = new THREE.Vector3(
+    BaristaStation.GRINDER_FORK_WORLD.x,
+    BaristaStation.GRINDER_FORK_WORLD.y - EspressoScene.BASKET_BOTTOM_Y,
+    BaristaStation.GRINDER_FORK_WORLD.z,
+  );
+  private readonly matTargetPos = new THREE.Vector3(0.0, -0.020 - EspressoScene.BASKET_BOTTOM_Y, 0.132);
+  private readonly groupTargetPos = new THREE.Vector3(0, 0, 0);
 
   private readonly basketTopY = EspressoScene.BASKET_BOTTOM_Y + 0.021;
   private readonly basketInnerY = EspressoScene.BASKET_BOTTOM_Y + 0.003;
@@ -106,22 +138,40 @@ export class PrepVisuals {
     // 200 instanced 3D micro-clumps sharing the exact same dark-roast grounds material
     // (they genuinely dissolve to 0 as WDT distribution approaches "Silky Level"!)
     const clumpCount = 200;
-    const clumpGeo = new THREE.DodecahedronGeometry(0.00125, 0);
+    const clumpGeo = createOrganicClumpGeometry(0.00125);
     this.clumpMesh = new THREE.InstancedMesh(clumpGeo, this.groundsUniforms.material, clumpCount);
     this.clumpMesh.position.y = this.basketInnerY;
     this.clumpMesh.receiveShadow = true;
     for (let i = 0; i < clumpCount; i++) {
       const rNorm = Math.sqrt((i + 0.5) / clumpCount) * 0.89;
       const ang = i * 2.3999632 + Math.sin(i * 12.7) * 0.18;
+      const cx = Math.cos(ang) * rNorm * 0.0268;
+      const cz = Math.sin(ang) * rNorm * 0.0268;
+      const scale = 0.45 + ((i * 37) % 10) * 0.1;
+      const rotY = i * 1.1;
+      const rotX = i * 0.7;
       this.clumps.push({
-        x: Math.cos(ang) * rNorm * 0.0268,
-        z: Math.sin(ang) * rNorm * 0.0268,
+        x: cx,
+        z: cz,
         rNorm,
-        scale: 0.45 + ((i * 37) % 10) * 0.1,
-        rotY: i * 1.1,
-        rotX: i * 0.7,
+        scale,
+        rotY,
+        rotX,
       });
+      this.dummy.position.set(cx, 0.018, cz);
+      this.dummy.rotation.set(rotX, rotY, 0);
+      this.dummy.scale.setScalar(scale);
+      this.dummy.updateMatrix();
+      this.clumpMesh.setMatrixAt(i, this.dummy.matrix);
     }
+    this.clumpMesh.instanceMatrix.needsUpdate = true;
+    this.clumpMesh.computeBoundingSphere();
+    // Keep count = MAX_CAPACITY permanently for Three r174 WebGPU InstancedMesh; hide inactive slots via zero-scale
+    for (let i = 0; i < clumpCount; i++) {
+      this.clumpMesh.setMatrixAt(i, this.zeroMatrix);
+    }
+    this.clumpMesh.instanceMatrix.needsUpdate = true;
+    this.clumpMesh.visible = false;
     this.groundsGroup.add(this.clumpMesh);
     this.portafilterGroup.add(this.groundsGroup);
 
@@ -233,24 +283,20 @@ export class PrepVisuals {
     if (phase === 'grind') {
       // Resting squarely on the grinder fork beneath the angled exit chute
       return {
-        pos: new THREE.Vector3(
-          BaristaStation.GRINDER_FORK_WORLD.x,
-          BaristaStation.GRINDER_FORK_WORLD.y - EspressoScene.BASKET_BOTTOM_Y,
-          BaristaStation.GRINDER_FORK_WORLD.z,
-        ),
+        pos: this.grindTargetPos,
         rotY: -0.62,
       };
     }
     if (phase === 'dose' || phase === 'distribute' || phase === 'tamp') {
       // Resting solidly on the matte silicone barista tamping mat in front of the machine
       return {
-        pos: new THREE.Vector3(0.0, -0.020 - EspressoScene.BASKET_BOTTOM_Y, 0.132),
+        pos: this.matTargetPos,
         rotY: -0.45,
       };
     }
     // Locked into the E61 group head
     return {
-      pos: new THREE.Vector3(0, 0, 0),
+      pos: this.groupTargetPos,
       rotY: 0,
     };
   }
@@ -305,7 +351,14 @@ export class PrepVisuals {
     // skip entirely when hidden or when prep parameters have not changed
     if (!this.groundsGroup.visible) {
       if (this.wasGroundsVisible) {
-        this.clumpMesh.count = 0;
+        if (this.lastVisibleClumps > 0) {
+          for (let i = 0; i < this.lastVisibleClumps; i++) {
+            this.clumpMesh.setMatrixAt(i, this.zeroMatrix);
+          }
+          this.clumpMesh.instanceMatrix.needsUpdate = true;
+          this.lastVisibleClumps = 0;
+        }
+        this.clumpMesh.visible = false;
         this.wasGroundsVisible = false;
       }
     } else {
@@ -313,6 +366,10 @@ export class PrepVisuals {
       if (puckKey !== this.lastPuckKey || !this.wasGroundsVisible) {
         this.lastPuckKey = puckKey;
         this.wasGroundsVisible = true;
+
+        const peakBias = (1 - THREE.MathUtils.smoothstep(prep.distribution, 0.15, 0.85)) * (1 - compressed * 0.9);
+        const peakX = 0.0058 * peakBias;
+        const peakZ = -0.0046 * peakBias;
 
         const posAttr = this.groundsGeo.getAttribute('position') as THREE.BufferAttribute;
         const arr = posAttr.array as Float32Array;
@@ -328,7 +385,8 @@ export class PrepVisuals {
             continue;
           }
 
-          const mound = (1 - rNorm * rNorm) * moundAmp;
+          const rPeak = Math.min(1, Math.hypot(x - peakX, z - peakZ) / 0.031);
+          const mound = Math.max(0, 1 - rPeak * rPeak) * moundAmp * (1.0 + 0.18 * peakBias);
           const clumps =
             (Math.sin(x * 195 + 1.2) * Math.cos(z * 175 - 0.7) * 0.6 +
               Math.sin((x + z) * 260) * 0.4) *
@@ -344,10 +402,10 @@ export class PrepVisuals {
         const clumpRemain =
           (1 - THREE.MathUtils.smoothstep(prep.distribution, 0.25, 0.94)) * (1 - compressed * 0.92);
         const visibleClumps = Math.round(this.clumps.length * groundFill * clumpRemain);
-        this.clumpMesh.count = visibleClumps;
         for (let i = 0; i < visibleClumps; i++) {
           const c = this.clumps[i];
-          const mound = (1 - c.rNorm * c.rNorm) * moundAmp;
+          const rPeak = Math.min(1, Math.hypot(c.x - peakX, c.z - peakZ) / 0.031);
+          const mound = Math.max(0, 1 - rPeak * rPeak) * moundAmp * (1.0 + 0.18 * peakBias);
           const clumps =
             (Math.sin(c.x * 195 + 1.2) * Math.cos(c.z * 175 - 0.7) * 0.6 +
               Math.sin((c.x + c.z) * 260) * 0.4) *
@@ -363,9 +421,14 @@ export class PrepVisuals {
           this.dummy.updateMatrix();
           this.clumpMesh.setMatrixAt(i, this.dummy.matrix);
         }
-        if (visibleClumps > 0) {
+        for (let i = visibleClumps; i < this.lastVisibleClumps; i++) {
+          this.clumpMesh.setMatrixAt(i, this.zeroMatrix);
+        }
+        if (visibleClumps > 0 || this.lastVisibleClumps > 0) {
           this.clumpMesh.instanceMatrix.needsUpdate = true;
         }
+        this.clumpMesh.visible = visibleClumps > 0;
+        this.lastVisibleClumps = visibleClumps;
       }
     }
 

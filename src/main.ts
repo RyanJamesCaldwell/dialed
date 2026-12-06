@@ -10,6 +10,7 @@ import {
   type PrepState,
   type ShotState,
 } from './sim/extraction';
+import { MACHINE_ORDER, getMachineProfile, type MachineId } from './sim/machines';
 import { gradeShot } from './sim/grading';
 import { renderResultCard } from './ui/resultCard';
 
@@ -17,6 +18,7 @@ const canvas = document.getElementById('scene-canvas') as HTMLCanvasElement;
 const loaderEl = document.getElementById('loader') as HTMLDivElement;
 const loaderFillEl = document.getElementById('loader-fill') as HTMLDivElement;
 const loaderStatusEl = document.getElementById('loader-status') as HTMLDivElement;
+const btnMachine = document.getElementById('btn-machine') as HTMLButtonElement;
 const btnOverview = document.getElementById('btn-overview') as HTMLButtonElement;
 const btnQuality = document.getElementById('btn-quality') as HTMLButtonElement;
 const btnMute = document.getElementById('btn-mute') as HTMLButtonElement;
@@ -37,9 +39,11 @@ let prepVisuals: PrepVisuals;
 let baristaStation: BaristaStation;
 
 let phase: GamePhase = 'dose';
+let machineId: MachineId = 'e61-bianca';
 let cupBeanCount = 0; // Exact integer bean count (1 bean = 0.13g) -> zero 120Hz ProMotion rounding bugs!
 let prep: PrepState = {
   ...createDefaultPrep(),
+  machineId,
   doseGrams: 0.0,
   grindSetting: 4.2,
   distribution: 0.18,
@@ -50,6 +54,9 @@ let prep: PrepState = {
 let shot: ShotState = createInitialShotState(prep);
 let pumpHeld = false;
 let shotCompleted = false;
+let drippingOff = false;
+let dripOffElapsed = 0;
+let resultEnteredAtMs = 0;
 let tampHeld = false;
 let tampCalibratedClicked = false;
 let grindHeld = false;
@@ -61,6 +68,48 @@ let wdtPrevAngle: number | null = null;
 let wdtOrbitAccum = 0;
 let lastWdtSoundTime = 0;
 let pullAbortController: AbortController | null = null;
+let lastShadowInvalidateMs = 0;
+let hadShadowMotion = false;
+let machineSwitching = false;
+
+function isShotActive(): boolean {
+  return (
+    phase === 'pull' &&
+    (pumpHeld || drippingOff || shot.pumping || shot.flowRateGps > 0.005 || shot.streamStage !== 'idle')
+  );
+}
+
+function syncMachineSwitchDisabled() {
+  btnMachine.disabled = machineSwitching || isShotActive();
+}
+
+function syncMachineButton(id: MachineId) {
+  const profile = getMachineProfile(id);
+  btnMachine.textContent = id === 'linea-mini' ? 'LINEA' : 'E61';
+  btnMachine.title = `${profile.name} (${profile.subtitle})`;
+}
+
+async function applyMachine(id: MachineId): Promise<void> {
+  if (machineSwitching || id === machineId) return;
+  machineSwitching = true;
+  syncMachineSwitchDisabled();
+  try {
+    await espressoScene.setMachine(id);
+    machineId = id;
+    prep.machineId = id;
+    const profile = getMachineProfile(id);
+    syncMachineButton(id);
+    sound.setMachinePumpMode(profile.pumpKind);
+    espressoScene.updateMachineGauges(shot.pressureBar, 1.25, shot.pumpPulseAmp, 0);
+  } catch (err) {
+    console.error('Failed to switch machine:', err);
+    syncMachineButton(machineId);
+  } finally {
+    machineSwitching = false;
+    syncMachineSwitchDisabled();
+  }
+}
+syncMachineButton(machineId);
 
 function haptic(ms = 10) {
   try {
@@ -126,8 +175,17 @@ function setOverviewMode(active: boolean) {
   }
 }
 
-btnOverview.addEventListener('click', () => {
+btnMachine.addEventListener('click', () => {
+  if (machineSwitching || isShotActive()) return;
   sound.unlock();
+  sound.playDialClick();
+  haptic(10);
+  const idx = MACHINE_ORDER.indexOf(machineId);
+  const nextId = MACHINE_ORDER[(idx + 1) % MACHINE_ORDER.length];
+  void applyMachine(nextId);
+});
+
+btnOverview.addEventListener('click', () => {
   setOverviewMode(!overviewActive);
 });
 
@@ -150,7 +208,6 @@ canvas.addEventListener('pointerdown', (e) => {
     return;
   }
   if (phase === 'dose') {
-    sound.unlock();
     doseDragStartX = e.clientX;
     canvas.setPointerCapture(e.pointerId);
   }
@@ -216,7 +273,6 @@ btnQuality.addEventListener('click', () => {
 });
 
 btnMute.addEventListener('click', () => {
-  sound.unlock();
   const next = !sound.isMuted();
   sound.setMuted(next);
   btnMute.textContent = next ? 'OFF' : 'SFX';
@@ -247,10 +303,16 @@ function setPhase(next: GamePhase) {
   pullAbortController?.abort();
   pullAbortController = null;
   pumpHeld = false;
+  drippingOff = false;
+  dripOffElapsed = 0;
   tampHeld = false;
   grindHeld = false;
   sound.setGrinding(false);
   wdtCursor.active = false;
+  if (next !== 'grind' && baristaStation?.isPouringToHopper()) {
+    baristaStation.skipPourToHopper();
+  }
+  syncMachineSwitchDisabled();
 
   if (next === 'pull') {
     espressoScene.setCameraPreset('pull');
@@ -289,15 +351,22 @@ function setPhase(next: GamePhase) {
       phasePill.textContent = '5 · PULL';
       shot = createInitialShotState(prep);
       shotCompleted = false;
+      drippingOff = false;
+      dripOffElapsed = 0;
       extractionVisuals.reset();
+      espressoScene.updateBasketFloor(0, prep.distribution, 0, prep.tiltAngleRad);
+      espressoScene.updateScaleDisplay(0, 0, true);
       telemetryEl.classList.remove('hidden');
       renderPullUI();
       break;
     case 'result': {
       phasePill.textContent = 'GRADED';
+      resultEnteredAtMs = performance.now();
+      (extractionVisuals as ExtractionVisuals & { retireDrips?: () => void }).retireDrips?.();
       sound.silenceExtraction();
       controlsLayer.innerHTML = '';
       telemetryEl.classList.add('hidden');
+      espressoScene.updateScaleDisplay(shot.yieldGrams, shot.elapsedSec, true);
       const grade = gradeShot(shot, prep);
       renderResultCard(resultOverlay, grade, shot, startNewRound, (inspecting) => {
         resultInspecting = inspecting;
@@ -318,6 +387,7 @@ function startNewRound() {
   cupBeanCount = 0;
   prep = {
     ...createDefaultPrep(),
+    machineId,
     doseGrams: 0.0,
     grindSetting: 4.2,
     distribution: 0.18,
@@ -328,8 +398,11 @@ function startNewRound() {
   grindProgress = 0;
   shot = createInitialShotState(prep);
   shotCompleted = false;
+  drippingOff = false;
+  dripOffElapsed = 0;
   extractionVisuals.reset();
-  espressoScene.updateScaleDisplay(0, 0);
+  espressoScene.updateBasketFloor(0, prep.distribution, 0, prep.tiltAngleRad);
+  espressoScene.updateScaleDisplay(0, 0, true);
   setPhase('dose');
 }
 
@@ -435,7 +508,12 @@ function renderDoseUI() {
     sound.unlock();
     sound.playDialClick();
     haptic(14);
+    const beansToPour = cupBeanCount;
     setPhase('grind');
+    baristaStation.startPourToHopper(beansToPour, {
+      onPourTick: () => sound.playBeanPourTick(),
+      onSetDown: () => sound.playCeramicTap(),
+    });
   });
 
   syncDoseUI();
@@ -531,6 +609,9 @@ function renderGrindUI() {
   btnGrind.addEventListener('pointerdown', (e) => {
     e.preventDefault();
     sound.unlock();
+    if (baristaStation.isPouringToHopper()) {
+      baristaStation.skipPourToHopper();
+    }
     grindHeld = true;
     sound.setGrinding(true);
     btnGrind.setPointerCapture(e.pointerId);
@@ -622,10 +703,14 @@ function renderDistributeUI() {
     if (!wdtCursor.active) return;
     onSwipe(e.clientX, e.clientY);
   });
-  pad.addEventListener('pointerup', () => {
+  const stopWdt = () => {
     wdtCursor.active = false;
+    wdtPrevAngle = null;
     dot.style.opacity = '0';
-  });
+  };
+  pad.addEventListener('pointerup', stopWdt);
+  pad.addEventListener('pointercancel', stopWdt);
+  pad.addEventListener('lostpointercapture', stopWdt);
 
   document.getElementById('btn-next-tamp')?.addEventListener('click', () => {
     sound.unlock();
@@ -743,10 +828,11 @@ function renderPullUI() {
 
   const startPump = (e: PointerEvent) => {
     e.preventDefault();
-    if (shotCompleted) return;
+    if (shotCompleted || machineSwitching) return;
     sound.unlock();
     espressoScene.requestRender(1.0);
     pumpHeld = true;
+    syncMachineSwitchDisabled();
     pullPointerId = e.pointerId;
     pullStartY = e.clientY;
     pullStartZoom = espressoScene.getPullZoomTarget();
@@ -780,16 +866,22 @@ function renderPullUI() {
     pumpHeld = false;
     pullPointerId = null;
     btnPull.classList.remove('pulling');
+    if (shot.elapsedSec >= 0.4) {
+      sound.playSolenoidExhale();
+    }
     if (shot.elapsedSec >= 2.0) {
       shotCompleted = true;
+      drippingOff = true;
+      dripOffElapsed = 0;
       btnPull.disabled = true;
       btnPull.textContent = 'Finishing Drips…';
-      window.setTimeout(() => {
-        if (phase === 'pull') setPhase('result');
-      }, 650);
     } else {
+      // Unconditional pump release even before first flow so pumpActive never sticks true
+      shot.pumping = false;
+      sound.updateExtraction(shot, 0);
       btnPull.textContent = 'Hold to Pull';
     }
+    syncMachineSwitchDisabled();
   };
 
   pullAbortController?.abort();
@@ -799,7 +891,6 @@ function renderPullUI() {
   btnMacro.addEventListener(
     'click',
     () => {
-      sound.unlock();
       haptic(8);
       const next = espressoScene.getPullZoomTarget() > 0.35 ? 0 : 1;
       espressoScene.setPullZoom(next);
@@ -881,6 +972,7 @@ async function boot() {
     extractionVisuals = new ExtractionVisuals(espressoScene.scene);
     prepVisuals = new PrepVisuals(espressoScene.portafilterGroup);
     baristaStation = new BaristaStation(espressoScene.scene);
+    sound.setMachinePumpMode(getMachineProfile(machineId).pumpKind);
     espressoScene.ensureAnisotropyTangents();
 
     loaderStatusEl.textContent = 'Warming shaders…';
@@ -889,15 +981,18 @@ async function boot() {
     setPhase('dose');
     espressoScene.snapCameraToPreset('dose');
     prepVisuals.snapToPhase('dose');
-    espressoScene.updateScaleDisplay(0, 0);
+    espressoScene.updateScaleDisplay(0, 0, true);
+
+    const getDistributionEvenness = () =>
+      Math.max(0, Math.min(1, prep.distribution * (1 - prep.tampTilt * 0.45)));
 
     // Let EspressoScene sleep automatically when settled (zero GPU/CPU on static screens!)
     espressoScene.setActivityCheck(() => {
-      if (pumpHeld || grindHeld || tampHeld || wdtCursor.active || phase === 'lockin') {
+      if (pumpHeld || drippingOff || grindHeld || tampHeld || wdtCursor.active || phase === 'lockin') {
         return true;
       }
       if (baristaStation.hasActiveMotion()) return true;
-      if (phase === 'pull' && (shot.flowRateGps > 0.01 || shot.streamStage !== 'idle')) {
+      if (phase === 'pull' && (shot.pumping || shot.flowRateGps > 0.01 || shot.streamStage !== 'idle')) {
         return true;
       }
       return false;
@@ -909,40 +1004,119 @@ async function boot() {
       baristaStation.update(phase, prep, cupBeanCount, grindHeld, grindProgress, dt, elapsed);
       prepVisuals.update(phase, prep, grindProgress, wdtCursor, tampHeld, dt);
 
-      // Refresh cached directional shadow map only while shadow-casting props are actively moving
-      if (grindHeld || tampHeld || phase === 'lockin' || baristaStation.hasActiveMotion()) {
+      // Coalesced shadow invalidation: skip stationary grind holds, throttle during motion, and fire once on settle
+      const stationWithShadowCheck = baristaStation as BaristaStation & {
+        hasShadowCasterMotion?: () => boolean;
+      };
+      const stationShadowMotion =
+        typeof stationWithShadowCheck.hasShadowCasterMotion === 'function'
+          ? stationWithShadowCheck.hasShadowCasterMotion()
+          : baristaStation.hasActiveMotion();
+      const shadowMovingNow =
+        tampHeld || wdtCursor.active || phase === 'lockin' || stationShadowMotion;
+      if (shadowMovingNow) {
+        const nowMs = performance.now();
+        if (nowMs - lastShadowInvalidateMs >= 50) {
+          lastShadowInvalidateMs = nowMs;
+          espressoScene.invalidateShadows();
+        }
+        hadShadowMotion = true;
+      } else if (hadShadowMotion) {
+        hadShadowMotion = false;
         espressoScene.invalidateShadows();
       }
 
-      if (phase === 'pull' || phase === 'result') {
-        if (phase === 'pull' || shot.flowRateGps > 0.005 || shot.streamStage !== 'idle') {
+      // Animate active machine paddle / lever & live damped pressure gauges
+      const controlActive = phase === 'pull' && pumpHeld ? 1 : 0;
+      espressoScene.setMachineControl(controlActive);
+      espressoScene.updateMachineGauges(shot.pressureBar, 1.25, shot.pumpPulseAmp, elapsed);
+
+      const distEvenness = getDistributionEvenness();
+
+      if (phase === 'pull') {
+        if (pumpHeld || drippingOff || shot.pumping || shot.flowRateGps > 0.005 || shot.streamStage !== 'idle') {
           stepExtraction(shot, prep, pumpHeld, dt);
-          extractionVisuals.update(shot, dt, elapsed, espressoScene.basketWetnessUniform);
+          extractionVisuals.update(shot, dt, elapsed, espressoScene.basketWetnessUniform, {
+            distributionEvenness: distEvenness,
+            preInfusion: shot.saturation,
+            flowRateGps: shot.flowRateGps,
+            settleAgeSec: 0,
+            steamIntensity: Math.min(1, shot.yieldGrams / 12),
+          });
+          espressoScene.updateBasketFloor(
+            espressoScene.basketWetnessUniform.value,
+            distEvenness,
+            Math.min(1, shot.yieldGrams / 40),
+            prep.tiltAngleRad,
+          );
           sound.updateExtraction(shot, dt);
           updateTelemetryUI();
+          syncMachineSwitchDisabled();
+
+          if (drippingOff) {
+            dripOffElapsed += dt;
+            if (shot.flowRateGps < 0.04 || dripOffElapsed >= 4.0) {
+              drippingOff = false;
+              (extractionVisuals as ExtractionVisuals & { retireDrips?: () => void }).retireDrips?.();
+              espressoScene.updateScaleDisplay(shot.yieldGrams, shot.elapsedSec, true);
+              setPhase('result');
+            }
+          }
         }
+      } else if (phase === 'result') {
+        const settleAgeSec = Math.max(0, (performance.now() - resultEnteredAtMs) / 1000);
+        const steamIntensity = Math.max(0, 1 - settleAgeSec / 1.9);
+        extractionVisuals.setSettleAge(settleAgeSec);
+        extractionVisuals.setSteamIntensity(steamIntensity);
       }
     });
 
-    // Debug state controller for automated Playwright verification across every game state
+    // Debug state controller for automated Playwright verification across every game state & machine
     (window as unknown as Record<string, unknown>).__DIALED__ = {
       scene: espressoScene,
       ready: true,
-      debugSetState(state: string) {
+      getRenderCount: () => espressoScene.getRenderCount(),
+      async debugSetState(state: string, nextMachineId?: MachineId) {
+        if (nextMachineId && nextMachineId !== machineId) {
+          await applyMachine(nextMachineId);
+        }
+        (
+          baristaStation as BaristaStation & { resetTransientAnimations?: () => void }
+        ).resetTransientAnimations?.();
         resultOverlay.classList.add('hidden');
+        const syncDebugPullVisuals = (elapsedSec: number) => {
+          const distEvenness = getDistributionEvenness();
+          espressoScene.setMachineControl(pumpHeld ? 1 : 0);
+          espressoScene.updateMachineGauges(shot.pressureBar, 1.25, shot.pumpPulseAmp, elapsedSec);
+          extractionVisuals.update(shot, 0.016, elapsedSec, espressoScene.basketWetnessUniform, {
+            distributionEvenness: distEvenness,
+            preInfusion: shot.saturation,
+            flowRateGps: shot.flowRateGps,
+            settleAgeSec: 0,
+            steamIntensity: Math.min(1, shot.yieldGrams / 12),
+          });
+          espressoScene.updateBasketFloor(
+            espressoScene.basketWetnessUniform.value,
+            distEvenness,
+            Math.min(1, shot.yieldGrams / 40),
+            prep.tiltAngleRad,
+          );
+          updateTelemetryUI();
+          espressoScene.updateScaleDisplay(shot.yieldGrams, shot.elapsedSec, true);
+        };
+
         if (state === 'dose') {
           cupBeanCount = 110; // ~14.3g
-          prep = { ...createDefaultPrep(), doseGrams: 14.3, distribution: 0.18, tampPressure: 0 };
+          prep = { ...createDefaultPrep(), machineId, doseGrams: 14.3, distribution: 0.18, tampPressure: 0 };
           grindProgress = 0;
           setPhase('dose');
-          baristaStation.startScoopTransfer('to_cup', 28, () => {});
           espressoScene.snapCameraToPreset('dose');
           prepVisuals.snapToPhase('dose');
-          baristaStation.update('dose', prep, cupBeanCount, false, 0, 0.56, 2.0);
+          baristaStation.update('dose', prep, cupBeanCount, false, 0, 0.016, 2.0);
           prepVisuals.update('dose', prep, 0, wdtCursor, false, 0.016);
         } else if (state === 'grind') {
           cupBeanCount = 138;
-          prep = { ...createDefaultPrep(), doseGrams: 18.0, grindSetting: 3.5, distribution: 0.18 };
+          prep = { ...createDefaultPrep(), machineId, doseGrams: 18.0, grindSetting: 3.5, distribution: 0.18 };
           setPhase('grind');
           grindProgress = 0.55;
           grindHeld = true;
@@ -953,7 +1127,7 @@ async function boot() {
         } else if (state === 'distribute' || state === 'distribute-silky') {
           cupBeanCount = 138;
           const dist = state === 'distribute-silky' ? 0.98 : 0.35;
-          prep = { ...createDefaultPrep(), doseGrams: 18.0, grindSetting: 3.5, distribution: dist };
+          prep = { ...createDefaultPrep(), machineId, doseGrams: 18.0, grindSetting: 3.5, distribution: dist };
           grindProgress = 1;
           wdtCursor = { x: 0.25, y: 0.15, active: true };
           setPhase('distribute');
@@ -962,7 +1136,7 @@ async function boot() {
           prepVisuals.update('distribute', prep, 1, wdtCursor, false, 0.5);
         } else if (state === 'tamp') {
           cupBeanCount = 138;
-          prep = { ...createDefaultPrep(), doseGrams: 18.0, grindSetting: 3.5, distribution: 0.96 };
+          prep = { ...createDefaultPrep(), machineId, doseGrams: 18.0, grindSetting: 3.5, distribution: 0.96 };
           grindProgress = 1;
           setPhase('tamp');
           prep.tampPressure = 0.74;
@@ -973,7 +1147,7 @@ async function boot() {
           updateTampFrame(0.016);
           prepVisuals.update('tamp', prep, 1, wdtCursor, true, 0.016);
         } else if (state === 'pull-good' || state === 'pull-mid' || state === 'pull-macro') {
-          prep = createDefaultPrep();
+          prep = { ...createDefaultPrep(), machineId };
           grindProgress = 1;
           setPhase('pull');
           espressoScene.snapCameraToPreset('pull');
@@ -986,11 +1160,11 @@ async function boot() {
             syncMacroButton?.();
           }
           prepVisuals.update('pull', prep, 1, wdtCursor, false, 0.016);
-          extractionVisuals.update(shot, 0.016, 21.0, espressoScene.basketWetnessUniform);
-          updateTelemetryUI();
+          syncDebugPullVisuals(21.0);
         } else if (state === 'pull-channeling') {
           prep = {
             ...createDefaultPrep(),
+            machineId,
             grindSetting: 4.5,
             distribution: 0.2,
             tampTilt: 0.85,
@@ -1004,32 +1178,32 @@ async function boot() {
           for (let i = 0; i < 280; i++) stepExtraction(shot, prep, true, 0.05); // 14s
           pumpHeld = true;
           prepVisuals.update('pull', prep, 1, wdtCursor, false, 0.016);
-          extractionVisuals.update(shot, 0.016, 14.0, espressoScene.basketWetnessUniform);
-          updateTelemetryUI();
+          syncDebugPullVisuals(14.0);
         } else if (state === 'overview') {
-          prep = createDefaultPrep();
+          prep = { ...createDefaultPrep(), machineId };
           grindProgress = 1;
           setPhase('pull');
           prepVisuals.snapToPhase('pull');
           shot = createInitialShotState(prep);
           for (let i = 0; i < 420; i++) stepExtraction(shot, prep, true, 0.05);
-          extractionVisuals.update(shot, 0.016, 21.0, espressoScene.basketWetnessUniform);
+          syncDebugPullVisuals(21.0);
           setOverviewMode(true);
           espressoScene.snapCameraToPreset('overview');
         } else if (state === 'result-good') {
-          prep = createDefaultPrep();
+          prep = { ...createDefaultPrep(), machineId };
           grindProgress = 1;
           prepVisuals.snapToPhase('pull');
           shot = createInitialShotState(prep);
           for (let i = 0; i < 550; i++) stepExtraction(shot, prep, true, 0.05); // 27.5s -> ~36g
-          for (let i = 0; i < 20; i++) stepExtraction(shot, prep, false, 0.05); // finish drips cleanly
+          for (let i = 0; i < 50; i++) stepExtraction(shot, prep, false, 0.05); // finish drips cleanly
           pumpHeld = false;
-          extractionVisuals.update(shot, 0.016, 28.5, espressoScene.basketWetnessUniform);
+          syncDebugPullVisuals(30.0);
           setPhase('result');
           espressoScene.snapCameraToPreset('result');
         } else if (state === 'result-channeling') {
           prep = {
             ...createDefaultPrep(),
+            machineId,
             grindSetting: 5.2,
             distribution: 0.22,
             tampTilt: 0.82,
@@ -1040,9 +1214,11 @@ async function boot() {
           prepVisuals.snapToPhase('pull');
           shot = createInitialShotState(prep);
           for (let i = 0; i < 340; i++) stepExtraction(shot, prep, true, 0.05); // 17s fast channeled
+          for (let i = 0; i < 50; i++) stepExtraction(shot, prep, false, 0.05);
           pumpHeld = false;
-          extractionVisuals.update(shot, 0.016, 17.0, espressoScene.basketWetnessUniform);
+          syncDebugPullVisuals(19.5);
           setPhase('result');
+          espressoScene.snapCameraToPreset('result');
         }
       },
     };

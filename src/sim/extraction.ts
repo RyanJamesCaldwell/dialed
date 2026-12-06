@@ -1,3 +1,5 @@
+import { getMachineProfile, type MachineId } from './machines';
+
 export interface PrepState {
   /** Grams of coffee in basket (16.0 - 20.0, target 18.0) */
   doseGrams: number;
@@ -11,7 +13,13 @@ export interface PrepState {
   tampTilt: number;
   /** Direction of tilt/weakness in radians (0 = 3 o'clock, PI/2 = 12 o'clock, PI = 9 o'clock) */
   tiltAngleRad: number;
+  /** Optional espresso machine profile (defaults to 'e61-bianca') */
+  machineId?: MachineId;
+  /** Optional flow-paddle / lever scalar (defaults to 1.0) */
+  flowControl?: number;
 }
+
+export type ShotParams = PrepState;
 
 export interface TelemetrySample {
   time: number;
@@ -28,6 +36,8 @@ export interface ShotState {
   yieldGrams: number;
   flowRateGps: number;
   pressureBar: number;
+  /** Damped visual pressure-ripple envelope amplitude in bar (never raw 50/60 Hz) */
+  pumpPulseAmp: number;
   /** 0..1 pre-infusion saturation of puck */
   saturation: number;
   /** 0..1 instantaneous channeling intensity */
@@ -80,6 +90,7 @@ export function createInitialShotState(prep: PrepState): ShotState {
     yieldGrams: 0,
     flowRateGps: 0,
     pressureBar: 0,
+    pumpPulseAmp: 0,
     saturation: 0,
     channeling: 0,
     peakChanneling: 0,
@@ -158,18 +169,25 @@ export function stepExtraction(
   }
 
   const { baseResistance, rawChannelRisk } = computePuckPhysics(prep);
+  const machine = getMachineProfile(prep.machineId);
 
   if (pumpOn) {
     shot.elapsedSec += safeDt;
 
-    // 1. Pressure build-up (vibratory pump ramps over ~2.8s toward resistance-limited ceiling)
-    const targetPressure = clamp(
-      9.0 * (baseResistance / (0.28 + baseResistance * 0.72)),
-      2.2,
-      10.6,
-    );
-    const rampRate = 1.45;
-    shot.pressureBar += (targetPressure - shot.pressureBar) * (1 - Math.exp(-safeDt * rampRate));
+    // 1. Pressure build-up & damped pulse envelope driven by machine hydraulics
+    const hydraulics = machine.hydraulics({
+      elapsedSec: shot.elapsedSec,
+      pumpOn: true,
+      saturation: shot.saturation,
+      puckResistance: baseResistance,
+      flowControl: prep.flowControl,
+    });
+    const pressureTrackRate = machine.pumpKind === 'rotary' ? 6.5 : 4.2;
+    shot.pressureBar +=
+      (hydraulics.targetBar - shot.pressureBar) *
+      (1 - Math.exp(-safeDt * pressureTrackRate));
+    shot.pumpPulseAmp +=
+      (hydraulics.pulseAmp - shot.pumpPulseAmp) * (1 - Math.exp(-safeDt * 6.0));
 
     // 2. Puck saturation (pre-infusion time: ~3.5s at sweet spot, longer if fine, shorter if coarse)
     const satRate = clamp(0.28 / Math.pow(baseResistance, 0.42), 0.09, 0.85);
@@ -252,13 +270,22 @@ export function stepExtraction(
       });
     }
   } else {
-    // Pump off: pressure bleeds via 3-way solenoid, residual drips taper off over ~0.9s
-    shot.pressureBar *= Math.exp(-safeDt * 7.5);
-    shot.channeling *= Math.exp(-safeDt * 6.0);
-    shot.flowRateGps *= Math.exp(-safeDt * 4.2);
-    if (shot.flowRateGps > 0.04) {
+    // Pump off: 3-way solenoid drops head pressure briskly while residual coffee
+    // in the basket/spouts drips off smoothly to flowRateGps < 0.08 within ~1.2-2.5s
+    const pressureDecayRate = machine.solenoid ? 9.5 : 2.2;
+    shot.pressureBar *= Math.exp(-safeDt * pressureDecayRate);
+    if (shot.pressureBar < 0.01) shot.pressureBar = 0;
+
+    shot.pumpPulseAmp *= Math.exp(-safeDt * 12.0);
+    if (shot.pumpPulseAmp < 0.001) shot.pumpPulseAmp = 0;
+
+    shot.channeling *= Math.exp(-safeDt * 6.5);
+    if (shot.channeling < 0.001) shot.channeling = 0;
+
+    shot.flowRateGps *= Math.exp(-safeDt * 2.1);
+    if (shot.flowRateGps >= 0.04) {
       shot.yieldGrams += shot.flowRateGps * safeDt;
-      shot.streamStage = shot.flowRateGps > 0.22 ? 'cone' : 'beads';
+      shot.streamStage = shot.flowRateGps > 0.35 ? 'cone' : 'beads';
     } else {
       shot.flowRateGps = 0;
       shot.streamStage = 'idle';

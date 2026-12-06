@@ -1,9 +1,25 @@
 import * as THREE from 'three';
-import { WebGPURenderer, PostProcessing } from 'three/webgpu';
-import { pass, float, vec4 } from 'three/tsl';
+import { WebGPURenderer, PostProcessing, PMREMGenerator } from 'three/webgpu';
+import {
+  Fn,
+  pass,
+  float,
+  vec2,
+  vec4,
+  dot,
+  fract,
+  clamp,
+  smoothstep,
+  screenUV,
+  screenCoordinate,
+  agxToneMapping,
+} from 'three/tsl';
 import { bloom } from 'three/examples/jsm/tsl/display/BloomNode.js';
 import { RGBELoader } from 'three/examples/jsm/loaders/RGBELoader.js';
 import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js';
+import type { MachineId } from '../sim/machines';
+import { mergeStaticGeometries, type MachineRig } from './machines/types';
+import { createBasketFloorMaterial } from './ExtractionVisuals';
 import {
   createAnodizedBlackMaterial,
   createBrushedSteelMaterial,
@@ -11,7 +27,6 @@ import {
   createContactShadowMaterial,
   createEspressoGlassMaterial,
   createMatteBlackBodyMaterial,
-  createPerforatedBasketMaterial,
   createRectContactShadowMaterial,
   createSiliconeMatMaterial,
   createWalnutMaterial,
@@ -53,12 +68,13 @@ export const CAMERA_PRESETS: Record<CameraPresetName, CameraPreset> = {
     target: new THREE.Vector3(0.0, -0.008, 0.125),
     fov: 34,
   },
-  // Tight side three-quarter hero shot: camera y=0.079 sits below the protruding naked basket (0.118)
-  // to reveal the perforated underside AND above the glass rim (0.073) to show crema, with scale LED above bottom UI
+  // Side three-quarter hero shot: camera y=0.092 sits below the protruding naked basket (0.118)
+  // to reveal the perforated underside, above the glass rim (0.073) for crema, and tall enough
+  // for the top ~20% to clearly frame the E61 chrome mushroom bell & lever OR Linea Mini ivory brow & paddle
   pull: {
-    position: new THREE.Vector3(-0.158, 0.079, 0.368),
-    target: new THREE.Vector3(0.012, 0.048, 0.0),
-    fov: 36,
+    position: new THREE.Vector3(-0.178, 0.092, 0.435),
+    target: new THREE.Vector3(0.012, 0.078, 0.0),
+    fov: 38,
   },
   // Post-shot hero view: frames the freshly poured espresso glass & swirling crema in the upper half above the score card
   result: {
@@ -82,6 +98,89 @@ export function detectDefaultQuality(): QualityTier {
   return isSmallLowEnd ? 'low' : 'balanced';
 }
 
+/**
+ * Custom AgX tone mapping with free 1-LSB static film grain (kills 8-bit dark-wall banding)
+ * and a subtle radial vignette (~14% edge darkening) — zero extra render passes!
+ */
+const agxGrainVignetteToneMapping = Fn(([color, exposure]: [any, any]) => {
+  const mapped = agxToneMapping(color, exposure);
+  const centered = screenUV.sub(vec2(0.5, 0.5));
+  const distSq = dot(centered, centered);
+  const vignette = float(1.0).sub(smoothstep(0.16, 0.62, distSq).mul(0.14));
+  // Interleaved gradient noise for clean 1-LSB dithering without temporal shimmer
+  const ign = fract(
+    float(52.9829189).mul(fract(dot(screenCoordinate.xy, vec2(0.06711056, 0.00583715)))),
+  );
+  const grain = ign.sub(0.5).mul(0.0022);
+  return clamp(mapped.mul(vignette).add(grain), 0.0, 1.0);
+});
+
+// 7-segment bitmasks: bit0=top(a), bit1=topRight(b), bit2=botRight(c), bit3=bot(d), bit4=botLeft(e), bit5=topLeft(f), bit6=mid(g)
+const SEVEN_SEG_MAP: Record<string, number> = {
+  '0': 0b0111111,
+  '1': 0b0000110,
+  '2': 0b1011011,
+  '3': 0b1001111,
+  '4': 0b1100110,
+  '5': 0b1101101,
+  '6': 0b1111101,
+  '7': 0b0000111,
+  '8': 0b1111111,
+  '9': 0b1101111,
+  '-': 0b1000000,
+  ' ': 0b0000000,
+};
+
+function drawSevenSegDigit(
+  ctx: CanvasRenderingContext2D,
+  ch: string,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  thick: number,
+  litColor: string,
+  ghostColor: string,
+  glowColor: string,
+): void {
+  const mask = SEVEN_SEG_MAP[ch] ?? 0;
+  const halfH = h * 0.5;
+  const pad = thick * 0.45;
+  const segs: Array<[number, number, number, number]> = [
+    [x + pad, y, w - pad * 2, thick], // a: top
+    [x + w - thick, y + pad, thick, halfH - pad * 1.4], // b: top-right
+    [x + w - thick, y + halfH + pad * 0.4, thick, halfH - pad * 1.4], // c: bot-right
+    [x + pad, y + h - thick, w - pad * 2, thick], // d: bottom
+    [x, y + halfH + pad * 0.4, thick, halfH - pad * 1.4], // e: bot-left
+    [x, y + pad, thick, halfH - pad * 1.4], // f: top-left
+    [x + pad, y + halfH - thick * 0.5, w - pad * 2, thick], // g: middle
+  ];
+
+  // 1) Faint 5% ghost unlit segments ("8")
+  ctx.shadowBlur = 0;
+  ctx.fillStyle = ghostColor;
+  for (let i = 0; i < 7; i++) {
+    if ((mask & (1 << i)) === 0) {
+      const [sx, sy, sw, sh] = segs[i];
+      ctx.fillRect(sx, sy, sw, sh);
+    }
+  }
+
+  // 2) Lit LED segments with subtle warm halo
+  if (mask !== 0) {
+    ctx.fillStyle = litColor;
+    ctx.shadowColor = glowColor;
+    ctx.shadowBlur = 4;
+    for (let i = 0; i < 7; i++) {
+      if ((mask & (1 << i)) !== 0) {
+        const [sx, sy, sw, sh] = segs[i];
+        ctx.fillRect(sx, sy, sw, sh);
+      }
+    }
+    ctx.shadowBlur = 0;
+  }
+}
+
 export class EspressoScene {
   readonly canvas: HTMLCanvasElement;
   readonly scene: THREE.Scene;
@@ -97,6 +196,12 @@ export class EspressoScene {
   readonly scaleDisplayTex: THREE.CanvasTexture;
 
   basketWetnessUniform!: { value: number };
+  private basketFloorUniforms: ReturnType<typeof createBasketFloorMaterial> | null = null;
+
+  private machineRig: MachineRig | null = null;
+  private currentMachineId: MachineId = 'e61-bianca';
+  private machineSwapSeq = 0;
+  private envRenderTarget: THREE.RenderTarget | null = null;
 
   private cameraPreset: CameraPresetName = 'dose';
   private currentTarget = CAMERA_PRESETS.dose.target.clone();
@@ -107,6 +212,9 @@ export class EspressoScene {
   private pullZoom = 0;
   private pullZoomTarget = 0;
   private resultInspecting = false;
+  private resultEnterTime = 0;
+  private resultSettleUntil = 0;
+  private resultSettled = false;
   private elapsed = 0;
   private lastTime = 0;
   private lastRenderTime = 0;
@@ -122,6 +230,7 @@ export class EspressoScene {
   private lastPixelHeight = 0;
   private scaleDisplayPlane: THREE.Mesh | null = null;
   private lastScaleText = '';
+  private lastScaleSampleMs = 0;
   private keyLight: THREE.DirectionalLight | null = null;
   private groupSpot: THREE.SpotLight | null = null;
   private isIOS = /iP(hone|ad|od)/i.test(navigator.userAgent);
@@ -158,7 +267,7 @@ export class EspressoScene {
     this.scaleDisplayCtx = this.scaleDisplayCanvas.getContext('2d')!;
     this.scaleDisplayTex = new THREE.CanvasTexture(this.scaleDisplayCanvas);
     this.scaleDisplayTex.colorSpace = THREE.SRGBColorSpace;
-    this.updateScaleDisplay(0, 0);
+    this.updateScaleDisplay(0, 0, true);
   }
 
   async init(onProgress?: (pct: number, label: string) => void): Promise<void> {
@@ -168,10 +277,10 @@ export class EspressoScene {
     onProgress?.(45, 'Loading café lighting…');
     await this.loadEnvironment();
 
-    onProgress?.(75, 'Building espresso station…');
+    onProgress?.(72, 'Building espresso station…');
     this.setupLights();
-    this.buildMachineAndTray();
-    this.buildGroupHead();
+    this.buildCafeBench();
+    await this.setMachine(this.currentMachineId);
     this.buildPortafilter();
     this.buildScaleAndCup();
 
@@ -203,6 +312,21 @@ export class EspressoScene {
     };
 
     await this.renderer.init();
+
+    // Register free CustomToneMapping (AgX + 1-LSB film grain + soft vignette) with graceful AgX fallback
+    try {
+      const lib = (this.renderer as unknown as {
+        library?: { addToneMapping?: (fn: unknown, type: number) => void };
+      }).library;
+      if (lib && typeof lib.addToneMapping === 'function') {
+        lib.addToneMapping(agxGrainVignetteToneMapping, THREE.CustomToneMapping);
+        this.renderer.toneMapping = THREE.CustomToneMapping;
+      }
+    } catch (err) {
+      console.warn('CustomToneMapping unavailable, keeping AgXToneMapping:', err);
+      this.renderer.toneMapping = THREE.AgXToneMapping;
+    }
+
     this.lastPixelWidth = 0;
     this.lastPixelHeight = 0;
     this.resize();
@@ -214,8 +338,11 @@ export class EspressoScene {
     console.warn('WebGPU device lost — recreating renderer…');
     try {
       this.disposePostProcessing();
+      this.envRenderTarget?.dispose();
+      this.envRenderTarget = null;
       this.renderer?.dispose();
       await this.createRenderer();
+      await this.loadEnvironment();
       this.tangentsPrepared = false;
       this.rebuildPostProcessing();
       this.invalidateShadows();
@@ -257,16 +384,106 @@ export class EspressoScene {
     try {
       const hdr = await loader.loadAsync('./assets/comfy_cafe_1k.hdr');
       hdr.mapping = THREE.EquirectangularReflectionMapping;
-      this.scene.environment = hdr;
-      this.scene.environmentIntensity = 0.52;
       this.scene.background = hdr;
       this.scene.backgroundBlurriness = 0.65;
       this.scene.backgroundIntensity = 0.16;
       this.scene.environmentRotation = new THREE.Euler(0, 1.85, 0);
       this.scene.backgroundRotation = new THREE.Euler(0, 1.85, 0);
+
+      // Bake a lightweight studio softbox PMREM over the café HDRI so chrome surfaces read bright and crisp
+      const softboxGeos: THREE.BufferGeometry[] = [];
+      const softboxMats: THREE.Material[] = [];
+      let pmrem: PMREMGenerator | null = null;
+      try {
+        const envScene = new THREE.Scene();
+        envScene.background = hdr;
+        envScene.backgroundRotation = new THREE.Euler(0, 1.85, 0);
+
+        const addSoftbox = (
+          w: number,
+          h: number,
+          pos: [number, number, number],
+          rgb: [number, number, number],
+        ) => {
+          const geo = new THREE.PlaneGeometry(w, h);
+          const col = new THREE.Color().setRGB(rgb[0], rgb[1], rgb[2]);
+          const mat = new THREE.MeshBasicMaterial({ color: col, side: THREE.DoubleSide });
+          const card = new THREE.Mesh(geo, mat);
+          card.position.set(pos[0], pos[1], pos[2]);
+          card.lookAt(0, 0.16, 0);
+          envScene.add(card);
+          softboxGeos.push(geo);
+          softboxMats.push(mat);
+        };
+
+        // 3 balanced studio softboxes (dialed cleanly so chrome pops without blowing out stream/walls)
+        addSoftbox(7.5, 4.5, [0.0, 5.2, 1.6], [3.1, 2.9, 2.6]); // large overhead studio softbox (~3.0)
+        addSoftbox(2.2, 6.0, [-4.8, 1.8, 3.0], [4.1, 3.8, 3.4]); // vertical camera-left chrome rim strip (~4.0)
+        addSoftbox(4.8, 4.0, [4.6, 2.2, 2.6], [2.5, 2.1, 1.7]); // warm café window fill (~2.4)
+
+        pmrem = new PMREMGenerator(this.renderer as any);
+        const rt = await pmrem.fromSceneAsync(envScene, 0.04, 0.1, 60, { size: 128 });
+        this.envRenderTarget?.dispose();
+        this.envRenderTarget = rt;
+        this.scene.environment = rt.texture;
+        // Baked PMREM already incorporates backgroundRotation + world-space softboxes; avoid double-rotating!
+        this.scene.environmentRotation.set(0, 0, 0);
+        this.scene.environmentIntensity = 0.76;
+      } catch (pmremErr) {
+        console.warn('PMREM softbox bake unavailable, falling back to raw HDRI:', pmremErr);
+        this.scene.environment = hdr;
+        this.scene.environmentRotation.set(0, 1.85, 0);
+        this.scene.environmentIntensity = 0.62;
+      } finally {
+        for (const g of softboxGeos) g.dispose();
+        for (const m of softboxMats) m.dispose();
+        pmrem?.dispose();
+      }
     } catch (err) {
       console.warn('HDRI failed to load, continuing with studio lights:', err);
     }
+  }
+
+  getMachineId(): MachineId {
+    return this.currentMachineId;
+  }
+
+  async setMachine(id: MachineId): Promise<void> {
+    const seq = ++this.machineSwapSeq;
+
+    let nextRig: MachineRig;
+    if (id === 'linea-mini') {
+      const mod = await import('./machines/lineaMini');
+      nextRig = mod.createLineaMiniRig();
+    } else {
+      const mod = await import('./machines/e61Bianca');
+      nextRig = mod.createE61BiancaRig();
+    }
+
+    if (this.disposed || seq !== this.machineSwapSeq) {
+      nextRig.dispose();
+      return;
+    }
+
+    this.currentMachineId = id;
+    if (this.machineRig) {
+      this.scene.remove(this.machineRig.root);
+      this.machineRig.dispose();
+    }
+
+    this.machineRig = nextRig;
+    this.scene.add(nextRig.root);
+    this.tangentsPrepared = false;
+    this.invalidateShadows();
+    this.requestRender(0.8);
+  }
+
+  setMachineControl(active01: number): void {
+    this.machineRig?.setControl(active01);
+  }
+
+  updateMachineGauges(brewBar: number, steamBar: number, pulseAmp: number, elapsed: number): void {
+    this.machineRig?.setGauge(brewBar, steamBar, pulseAmp, elapsed);
   }
 
   private setupLights(): void {
@@ -315,99 +532,7 @@ export class EspressoScene {
     this.scene.add(shelfGlow);
   }
 
-  private createGaugeTexture(title: string, maxVal: number, needleFrac: number, greenRange?: [number, number]): THREE.CanvasTexture {
-    const c = document.createElement('canvas');
-    c.width = 256;
-    c.height = 256;
-    const ctx = c.getContext('2d')!;
-
-    // Warm ivory enamel dial face
-    ctx.fillStyle = '#efe6d6';
-    ctx.beginPath();
-    ctx.arc(128, 128, 122, 0, Math.PI * 2);
-    ctx.fill();
-
-    // Subtle recessed inner ring
-    ctx.strokeStyle = 'rgba(40,30,22,0.22)';
-    ctx.lineWidth = 4;
-    ctx.beginPath();
-    ctx.arc(128, 128, 110, 0, Math.PI * 2);
-    ctx.stroke();
-
-    const startA = Math.PI * 0.78;
-    const sweep = Math.PI * 1.44;
-
-    // Optional green sweet-spot arc (e.g. 8–10 bar brew pressure or 1.0–1.5 bar steam)
-    if (greenRange) {
-      const a0 = startA + (greenRange[0] / maxVal) * sweep;
-      const a1 = startA + (greenRange[1] / maxVal) * sweep;
-      ctx.strokeStyle = '#3c8f54';
-      ctx.lineWidth = 10;
-      ctx.beginPath();
-      ctx.arc(128, 128, 92, a0, a1);
-      ctx.stroke();
-    }
-
-    // Tick marks & numbers
-    const ticks = maxVal <= 3 ? 10 : 16;
-    for (let i = 0; i <= ticks; i++) {
-      const t = i / ticks;
-      const a = startA + t * sweep;
-      const major = i % 2 === 0;
-      const r0 = major ? 80 : 88;
-      const r1 = 102;
-      ctx.strokeStyle = '#231b15';
-      ctx.lineWidth = major ? 3 : 1.6;
-      ctx.beginPath();
-      ctx.moveTo(128 + Math.cos(a) * r0, 128 + Math.sin(a) * r0);
-      ctx.lineTo(128 + Math.cos(a) * r1, 128 + Math.sin(a) * r1);
-      ctx.stroke();
-    }
-
-    ctx.fillStyle = '#3b2f26';
-    ctx.font = '700 20px "SF Pro Display", system-ui, sans-serif';
-    ctx.textAlign = 'center';
-    ctx.fillText(title, 128, 186);
-
-    // Brass-black needle
-    const nA = startA + needleFrac * sweep;
-    ctx.strokeStyle = '#1c1510';
-    ctx.lineWidth = 5;
-    ctx.lineCap = 'round';
-    ctx.beginPath();
-    ctx.moveTo(128 - Math.cos(nA) * 18, 128 - Math.sin(nA) * 18);
-    ctx.lineTo(128 + Math.cos(nA) * 86, 128 + Math.sin(nA) * 86);
-    ctx.stroke();
-
-    ctx.fillStyle = '#b88848';
-    ctx.beginPath();
-    ctx.arc(128, 128, 11, 0, Math.PI * 2);
-    ctx.fill();
-
-    const tex = new THREE.CanvasTexture(c);
-    tex.colorSpace = THREE.SRGBColorSpace;
-    return tex;
-  }
-
-  private buildMachineAndTray(): void {
-    const darkBrushed = createBrushedSteelMaterial({
-      tint: 0x3b3835,
-      baseRoughness: 0.36,
-      anisotropy: 0,
-    });
-    const brushed = createBrushedSteelMaterial({
-      tint: 0xa8a49e,
-      baseRoughness: 0.28,
-      anisotropy: 0,
-    });
-    const grateBrushed = createBrushedSteelMaterial({
-      tint: 0x8f8c86,
-      baseRoughness: 0.38,
-      anisotropy: 0,
-      envMapIntensity: 0.65,
-    });
-    const chrome = createChromeMaterial();
-    const darkMetal = createAnodizedBlackMaterial();
+  private buildCafeBench(): void {
     const matteBlack = createMatteBlackBodyMaterial();
     const wood = createWarmWoodCounterMaterial();
     const walnut = createWalnutMaterial();
@@ -440,21 +565,40 @@ export class EspressoScene {
       this.scene.add(s);
     };
 
-    // Wide walnut café bar counter with beveled front edge
-    const counter = new THREE.Mesh(new RoundedBoxGeometry(1.95, 0.045, 0.84, 3, 0.004), wood);
-    counter.position.set(-0.12, -0.0475, 0.04);
+    // Wide warm-wood café bar counter with rounded bullnose front edge (horizontal grain, no UV bullseye)
+    const counter = new THREE.Mesh(new RoundedBoxGeometry(1.96, 0.048, 0.87, 3, 0.005), wood);
+    counter.position.set(-0.12, -0.048, 0.045);
     counter.receiveShadow = true;
     this.scene.add(counter);
 
-    // Subtle dark front counter apron shadow under the overhanging walnut bar slab
-    const counterApron = new THREE.Mesh(
-      new THREE.BoxGeometry(1.85, 0.32, 0.72),
-      new THREE.MeshStandardMaterial({ color: 0x161210, roughness: 0.9, metalness: 0.04 }),
-    );
-    counterApron.position.set(-0.1, -0.225, -0.04);
-    this.scene.add(counterApron);
+    // Matte dark-espresso bar cabinet face extending cleanly below the counter so portrait view never shows a void
+    const cabinetMat = new THREE.MeshStandardMaterial({
+      color: 0x17110d,
+      roughness: 0.88,
+      metalness: 0.04,
+    });
+    const cabinetFace = new THREE.Mesh(new THREE.BoxGeometry(1.94, 0.80, 0.78), cabinetMat);
+    cabinetFace.position.set(-0.12, -0.47, 0.02);
+    cabinetFace.receiveShadow = true;
+    this.scene.add(cabinetFace);
 
-    // Architectural café backsplash wall behind the entire bar (replaces flat background void with real depth)
+    // Recessed under-lip shadow reveal + vertical cabinet door seams merged into 1 draw
+    const cabinetDetailGeos: THREE.BufferGeometry[] = [];
+    const revealGeo = new THREE.BoxGeometry(1.92, 0.012, 0.014);
+    revealGeo.translate(-0.12, -0.077, 0.412);
+    cabinetDetailGeos.push(revealGeo);
+    for (const sx of [-0.52, -0.12, 0.28]) {
+      const seamGeo = new THREE.BoxGeometry(0.004, 0.72, 0.006);
+      seamGeo.translate(sx, -0.46, 0.411);
+      cabinetDetailGeos.push(seamGeo);
+    }
+    const cabinetDetails = new THREE.Mesh(
+      mergeStaticGeometries(cabinetDetailGeos),
+      new THREE.MeshStandardMaterial({ color: 0x0c0907, roughness: 0.94 }),
+    );
+    this.scene.add(cabinetDetails);
+
+    // Architectural café backsplash wall behind the entire bar (static, no castShadow)
     const backWall = new THREE.Mesh(
       new THREE.BoxGeometry(2.6, 1.2, 0.04),
       new THREE.MeshStandardMaterial({ color: 0x1c1816, roughness: 0.88, metalness: 0.04 }),
@@ -476,10 +620,9 @@ export class EspressoScene {
     slats.instanceMatrix.needsUpdate = true;
     this.scene.add(slats);
 
-    // Floating walnut café back-bar shelf + brass brackets + warm LED cove strip
-    const wallShelf = new THREE.Mesh(new THREE.BoxGeometry(1.4, 0.022, 0.16), walnut);
+    // Floating warm-wood café back-bar shelf (horizontal wood grain matching counter) + warm LED cove strip
+    const wallShelf = new THREE.Mesh(new THREE.BoxGeometry(1.4, 0.022, 0.16), wood);
     wallShelf.position.set(-0.1, 0.44, -0.34);
-    wallShelf.castShadow = true;
     wallShelf.receiveShadow = true;
     this.scene.add(wallShelf);
 
@@ -505,156 +648,22 @@ export class EspressoScene {
     coffeeBag.rotation.y = -0.18;
     this.scene.add(jar1, jar1Lid, jar2, jar2Lid, coffeeBag);
 
-    // Matte charcoal silicone barista tamping mat with soft beveled edges + contact shadow
+    // Matte charcoal silicone barista tamping mat + raised front lip merged into 1 draw
     addRectShadow(0.0, 0.142, 0.185, 0.14);
-    const tampMat = new THREE.Mesh(new RoundedBoxGeometry(0.165, 0.006, 0.12, 3, 0.002), silicone);
-    tampMat.position.set(0.0, -0.022, 0.142);
+    const tampMatGeo = new RoundedBoxGeometry(0.165, 0.006, 0.12, 3, 0.002);
+    tampMatGeo.translate(0.0, -0.022, 0.142);
+    const matRimGeo = new RoundedBoxGeometry(0.167, 0.0035, 0.005, 2, 0.001);
+    matRimGeo.translate(0.0, -0.019, 0.20);
+    const tampMat = new THREE.Mesh(mergeStaticGeometries([tampMatGeo, matRimGeo]), silicone);
     tampMat.receiveShadow = true;
     this.scene.add(tampMat);
 
-    // Raised lip around tamping mat
-    const matRim = new THREE.Mesh(new RoundedBoxGeometry(0.167, 0.0035, 0.005, 2, 0.001), silicone);
-    matRim.position.set(0.0, -0.019, 0.20);
-    this.scene.add(matRim);
-
-    // Full deep dual-boiler E61 espresso machine chassis with chamfered edges + contact shadow
-    addRectShadow(0, -0.15, 0.39, 0.56);
-    const machineBody = new THREE.Mesh(new RoundedBoxGeometry(0.33, 0.34, 0.34, 3, 0.005), darkBrushed);
-    machineBody.position.set(0, 0.145, -0.238);
-    machineBody.castShadow = true;
-    machineBody.receiveShadow = true;
-    this.scene.add(machineBody);
-
-    // Subtle horizontal brushed-chrome panel seam & brass badge strip across machine front
-    const frontSeam = new THREE.Mesh(new THREE.BoxGeometry(0.312, 0.0025, 0.003), darkMetal);
-    frontSeam.position.set(0, 0.214, -0.067);
-    const frontBadge = new THREE.Mesh(new RoundedBoxGeometry(0.056, 0.011, 0.003, 2, 0.001), warmBrass);
-    frontBadge.position.set(0, 0.296, 0.01);
-    this.scene.add(frontSeam, frontBadge);
-
-    // Recessed brushed chrome side cheeks + top cup-warmer gallery rail
-    const trimGeo = new RoundedBoxGeometry(0.009, 0.342, 0.344, 2, 0.002);
-    const leftTrim = new THREE.Mesh(trimGeo, chrome);
-    leftTrim.position.set(-0.164, 0.145, -0.238);
-    const rightTrim = leftTrim.clone();
-    rightTrim.position.x = 0.164;
-    this.scene.add(leftTrim, rightTrim);
-
-    // Brushed stainless cup warmer tray on top of machine
-    const cupTray = new THREE.Mesh(new RoundedBoxGeometry(0.31, 0.006, 0.31, 2, 0.0015), brushed);
-    cupTray.position.set(0, 0.318, -0.235);
-    cupTray.receiveShadow = true;
-    this.scene.add(cupTray);
-
-    // 24-segment chrome cup-warmer guard rails (smooth reflections, no grazing spikes)
-    const railMat = chrome;
-    const railPostGeo = new THREE.CylinderGeometry(0.0036, 0.0036, 0.028, 24);
-    for (const [px, pz] of [
-      [-0.145, -0.09],
-      [0.145, -0.09],
-      [-0.145, -0.38],
-      [0.145, -0.38],
-    ]) {
-      const post = new THREE.Mesh(railPostGeo, railMat);
-      post.position.set(px, 0.334, pz);
-      this.scene.add(post);
-    }
-    const backRailBar = new THREE.Mesh(new THREE.CylinderGeometry(0.0036, 0.0036, 0.295, 24), railMat);
-    backRailBar.rotation.z = Math.PI / 2;
-    backRailBar.position.set(0, 0.346, -0.38);
-    const leftRailBar = new THREE.Mesh(new THREE.CylinderGeometry(0.0036, 0.0036, 0.295, 24), railMat);
-    leftRailBar.rotation.x = Math.PI / 2;
-    leftRailBar.position.set(-0.145, 0.346, -0.235);
-    const rightRailBar = leftRailBar.clone();
-    rightRailBar.position.x = 0.145;
-    this.scene.add(backRailBar, leftRailBar, rightRailBar);
-
-    // 3 ceramic demitasse espresso cups warming upside-down on the machine top deck
-    const demiGeo = new THREE.CylinderGeometry(0.025, 0.029, 0.048, 28);
-    for (const [cx, cz, mat] of [
-      [-0.085, -0.22, creamCeramic],
-      [-0.015, -0.25, creamCeramic],
-      [0.068, -0.21, espressoCeramic],
-    ] as Array<[number, number, THREE.Material]>) {
-      const demi = new THREE.Mesh(demiGeo, mat);
-      demi.position.set(cx, 0.345, cz);
-      demi.castShadow = true;
-      this.scene.add(demi);
-    }
-
-    // Upper machine overhang housing with chamfered edges
-    const upperBox = new THREE.Mesh(new RoundedBoxGeometry(0.33, 0.1, 0.155, 3, 0.004), darkBrushed);
-    upperBox.position.set(0, 0.265, -0.068);
-    upperBox.castShadow = true;
-    this.scene.add(upperBox);
-
-    // Subtle warm barista LED light bar recessed under the overhang
-    const ledStrip = new THREE.Mesh(
-      new THREE.BoxGeometry(0.085, 0.003, 0.006),
-      new THREE.MeshBasicMaterial({ color: 0xffe0b2 }),
-    );
-    ledStrip.position.set(0, 0.214, -0.048);
-    this.scene.add(ledStrip);
-
-    // Articulated stainless steam wand (left) + turned walnut steam valve knob with brass cap
-    const knobPts = [
-      new THREE.Vector2(0.012, 0.0),
-      new THREE.Vector2(0.017, 0.003),
-      new THREE.Vector2(0.021, 0.009),
-      new THREE.Vector2(0.0215, 0.015),
-      new THREE.Vector2(0.019, 0.019),
-      new THREE.Vector2(0.009, 0.02),
-    ];
-    const knobGeo = new THREE.LatheGeometry(knobPts, 32);
-    knobGeo.rotateX(Math.PI / 2);
-
-    const steamKnobBase = new THREE.Mesh(new THREE.CylinderGeometry(0.012, 0.014, 0.018, 24), chrome);
-    steamKnobBase.rotation.x = Math.PI / 2;
-    steamKnobBase.position.set(-0.125, 0.255, 0.012);
-    const steamKnob = new THREE.Mesh(knobGeo, walnut);
-    steamKnob.position.set(-0.125, 0.255, 0.019);
-    const steamCap = new THREE.Mesh(new THREE.CylinderGeometry(0.0085, 0.0085, 0.003, 24), warmBrass);
-    steamCap.rotation.x = Math.PI / 2;
-    steamCap.position.set(-0.125, 0.255, 0.039);
-    const steamJoint = new THREE.Mesh(new THREE.SphereGeometry(0.011, 20, 16), chrome);
-    steamJoint.position.set(-0.125, 0.185, -0.055);
-    const steamCurve = new THREE.CatmullRomCurve3([
-      new THREE.Vector3(-0.125, 0.185, -0.055),
-      new THREE.Vector3(-0.132, 0.125, -0.028),
-      new THREE.Vector3(-0.128, 0.068, 0.012),
-      new THREE.Vector3(-0.124, 0.036, 0.025),
-    ]);
-    const steamPipe = new THREE.Mesh(new THREE.TubeGeometry(steamCurve, 28, 0.0046, 16, false), chrome);
-    steamPipe.castShadow = true;
-    const steamSleeve = new THREE.Mesh(new THREE.CylinderGeometry(0.0062, 0.0062, 0.034, 18), matteBlack);
-    steamSleeve.position.set(-0.13, 0.115, -0.02);
-    steamSleeve.rotation.x = 0.42;
-    this.scene.add(steamKnobBase, steamKnob, steamCap, steamJoint, steamPipe, steamSleeve);
-
-    // Hot-water tap (right) + matching walnut valve knob
-    const waterKnobBase = steamKnobBase.clone();
-    waterKnobBase.position.x = 0.125;
-    const waterKnob = steamKnob.clone();
-    waterKnob.position.x = 0.125;
-    const waterCap = steamCap.clone();
-    waterCap.position.x = 0.125;
-    const waterCurve = new THREE.CatmullRomCurve3([
-      new THREE.Vector3(0.125, 0.185, -0.055),
-      new THREE.Vector3(0.125, 0.135, -0.02),
-      new THREE.Vector3(0.125, 0.095, -0.005),
-    ]);
-    const waterSpout = new THREE.Mesh(new THREE.TubeGeometry(waterCurve, 20, 0.0044, 16, false), chrome);
-    const waterTip = new THREE.Mesh(new THREE.CylinderGeometry(0.0065, 0.0058, 0.016, 20), chrome);
-    waterTip.position.set(0.125, 0.088, -0.005);
-    this.scene.add(waterKnobBase, waterKnob, waterCap, waterSpout, waterTip);
-
-    // Matte-black barista knock box with beveled body + contact shadow
+    // Matte-black barista knock box with beveled body + contact shadow (static, no castShadow)
     addRectShadow(0.255, 0.02, 0.155, 0.168);
     const knockBox = new THREE.Group();
     knockBox.position.set(0.255, -0.025, 0.02);
     const kbBody = new THREE.Mesh(new RoundedBoxGeometry(0.118, 0.095, 0.132, 3, 0.006), matteBlack);
     kbBody.position.y = 0.0475;
-    kbBody.castShadow = true;
     kbBody.receiveShadow = true;
     knockBox.add(kbBody);
     const kbInterior = new THREE.Mesh(
@@ -679,115 +688,6 @@ export class EspressoScene {
     towel.rotation.y = 0.08;
     towel.receiveShadow = true;
     this.scene.add(towel);
-
-    // Dark recessed drip tray basin with chamfered front lip
-    const basin = new THREE.Mesh(new RoundedBoxGeometry(0.33, 0.025, 0.18, 2, 0.003), darkMetal);
-    basin.position.set(0, -0.014, 0.016);
-    basin.receiveShadow = true;
-    this.scene.add(basin);
-
-    // Front lip of stainless drip tray
-    const frontLip = new THREE.Mesh(new RoundedBoxGeometry(0.335, 0.027, 0.009, 2, 0.002), grateBrushed);
-    frontLip.position.set(0, -0.013, 0.108);
-    this.scene.add(frontLip);
-
-    // Slotted stainless drip tray grate bars (15 bars batched into 1 InstancedMesh draw call)
-    const grateGroup = new THREE.Group();
-    const barGeo = new RoundedBoxGeometry(0.31, 0.0028, 0.0065, 2, 0.0008);
-    const barInstanced = new THREE.InstancedMesh(barGeo, grateBrushed, 15);
-    barInstanced.receiveShadow = true;
-    const barMat = new THREE.Matrix4();
-    for (let idx = 0; idx < 15; idx++) {
-      const i = idx - 7;
-      barMat.makeTranslation(0, -0.001, 0.012 + i * 0.0115);
-      barInstanced.setMatrixAt(idx, barMat);
-    }
-    barInstanced.instanceMatrix.needsUpdate = true;
-    grateGroup.add(barInstanced);
-    const sideRailGeo = new THREE.BoxGeometry(0.012, 0.003, 0.17);
-    const leftRail = new THREE.Mesh(sideRailGeo, grateBrushed);
-    leftRail.position.set(-0.154, -0.001, 0.012);
-    const rightRail = leftRail.clone();
-    rightRail.position.x = 0.154;
-    grateGroup.add(leftRail, rightRail);
-    this.scene.add(grateGroup);
-  }
-
-  private buildGroupHead(): void {
-    const chrome = createChromeMaterial();
-    const darkMetal = createAnodizedBlackMaterial();
-    const group = new THREE.Group();
-
-    // E61 thermosyphon chrome bell profile via LatheGeometry
-    const bellPts = [
-      new THREE.Vector2(0.036, 0.138),
-      new THREE.Vector2(0.043, 0.138),
-      new THREE.Vector2(0.0445, 0.142),
-      new THREE.Vector2(0.0445, 0.154),
-      new THREE.Vector2(0.042, 0.159),
-      new THREE.Vector2(0.039, 0.163),
-      new THREE.Vector2(0.037, 0.184),
-      new THREE.Vector2(0.0385, 0.19),
-      new THREE.Vector2(0.036, 0.2),
-      new THREE.Vector2(0.028, 0.21),
-      new THREE.Vector2(0.024, 0.228),
-      new THREE.Vector2(0.0, 0.228),
-    ];
-    const bellGeo = new THREE.LatheGeometry(bellPts, 64);
-    const bell = new THREE.Mesh(bellGeo, chrome);
-    bell.castShadow = true;
-    bell.receiveShadow = true;
-    group.add(bell);
-
-    // Group head mounting flange back to machine splashback
-    const neck = new THREE.Mesh(new THREE.BoxGeometry(0.072, 0.062, 0.075), chrome);
-    neck.position.set(0, 0.178, -0.045);
-    neck.castShadow = true;
-    group.add(neck);
-
-    // Subtle dark rubber group gasket ring peeking at the collar seam
-    const gasket = new THREE.Mesh(new THREE.TorusGeometry(0.0355, 0.0022, 12, 48), darkMetal);
-    gasket.rotation.x = Math.PI / 2;
-    gasket.position.y = 0.137;
-    group.add(gasket);
-
-    // Classic E61 brew lever on the right side of the group head
-    const leverCam = new THREE.Mesh(new THREE.CylinderGeometry(0.011, 0.011, 0.022, 20), chrome);
-    leverCam.rotation.z = Math.PI / 2;
-    leverCam.position.set(0.044, 0.172, -0.008);
-    const leverRod = new THREE.Mesh(new THREE.CylinderGeometry(0.0038, 0.0038, 0.055, 12), chrome);
-    leverRod.rotation.x = Math.PI / 2 - 0.35;
-    leverRod.position.set(0.052, 0.178, 0.016);
-    const leverGrip = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.009, 0.007, 0.032, 20),
-      createWalnutMaterial(),
-    );
-    leverGrip.rotation.x = Math.PI / 2 - 0.35;
-    leverGrip.position.set(0.052, 0.19, 0.048);
-    group.add(leverCam, leverRod, leverGrip);
-
-    // Dual analog pressure gauges embedded in upper splashback (Brew 0–16 bar left, Steam 0–2.5 bar right)
-    const brewTex = this.createGaugeTexture('BREW BAR', 16, 0.56, [8, 10]);
-    const steamTex = this.createGaugeTexture('STEAM', 2.5, 0.52, [1.0, 1.5]);
-
-    for (const [gx, tex] of [
-      [-0.072, brewTex],
-      [0.072, steamTex],
-    ] as Array<[number, THREE.CanvasTexture]>) {
-      const gaugeRim = new THREE.Mesh(new THREE.CylinderGeometry(0.024, 0.024, 0.01, 36), chrome);
-      gaugeRim.rotation.x = Math.PI / 2;
-      gaugeRim.position.set(gx, 0.258, 0.012);
-      group.add(gaugeRim);
-
-      const gaugeFace = new THREE.Mesh(
-        new THREE.CircleGeometry(0.021, 32),
-        new THREE.MeshStandardMaterial({ map: tex, roughness: 0.28 }),
-      );
-      gaugeFace.position.set(gx, 0.258, 0.0176);
-      group.add(gaugeFace);
-    }
-
-    this.scene.add(group);
   }
 
   private buildPortafilter(): void {
@@ -799,8 +699,9 @@ export class EspressoScene {
     });
     const chrome = createChromeMaterial();
     const walnut = createWalnutMaterial();
-    const { material: basketBottomMat, wetness } = createPerforatedBasketMaterial();
-    this.basketWetnessUniform = wetness;
+    const basketFloorData = createBasketFloorMaterial();
+    this.basketFloorUniforms = basketFloorData;
+    this.basketWetnessUniform = basketFloorData.uSaturation;
 
     this.portafilterGroup.position.set(0, 0, 0);
 
@@ -821,13 +722,13 @@ export class EspressoScene {
     headRing.receiveShadow = true;
     this.portafilterGroup.add(headRing);
 
-    // Bayonet locking ears (two opposing tabs on the top rim)
-    const earGeo = new THREE.BoxGeometry(0.016, 0.0055, 0.012);
-    const earLeft = new THREE.Mesh(earGeo, chrome);
-    earLeft.position.set(-0.04, bY + 0.017, 0);
-    const earRight = earLeft.clone();
-    earRight.position.x = 0.04;
-    this.portafilterGroup.add(earLeft, earRight);
+    // Bayonet locking ears (merged into 1 draw)
+    const earLeftGeo = new THREE.BoxGeometry(0.016, 0.0055, 0.012);
+    earLeftGeo.translate(-0.04, bY + 0.017, 0);
+    const earRightGeo = new THREE.BoxGeometry(0.016, 0.0055, 0.012);
+    earRightGeo.translate(0.04, bY + 0.017, 0);
+    const ears = new THREE.Mesh(mergeStaticGeometries([earLeftGeo, earRightGeo]), chrome);
+    this.portafilterGroup.add(ears);
 
     // Exposed precision stainless filter basket protruding slightly below the ring
     const basketPts = [
@@ -841,11 +742,11 @@ export class EspressoScene {
       new THREE.Vector2(0.0258, bY + 0.0015),
     ];
     const basketWall = new THREE.Mesh(new THREE.LatheGeometry(basketPts, 64), basketSteel);
-    basketWall.castShadow = true;
+    basketWall.castShadow = false;
     this.portafilterGroup.add(basketWall);
 
-    // Perforated bottom filter floor (visible from below in the 3/4 view!)
-    const basketFloor = new THREE.Mesh(new THREE.CircleGeometry(0.0268, 64), basketBottomMat);
+    // Perforated bottom filter floor with dynamic extraction spotting (visible from below!)
+    const basketFloor = new THREE.Mesh(new THREE.CircleGeometry(0.0268, 64), basketFloorData.material);
     basketFloor.rotation.x = Math.PI / 2; // face downward (-Y)
     basketFloor.position.y = bY;
     this.portafilterGroup.add(basketFloor);
@@ -866,7 +767,7 @@ export class EspressoScene {
     const bolsterGeo = new THREE.LatheGeometry(bolsterPts, 32);
     bolsterGeo.rotateX(Math.PI / 2);
     const bolster = new THREE.Mesh(bolsterGeo, chrome);
-    bolster.castShadow = true;
+    bolster.castShadow = false;
     handleAssembly.add(bolster);
 
     // Ergonomic turned walnut handle
@@ -915,10 +816,9 @@ export class EspressoScene {
     scaleShadow.position.set(0, 0.0005, 0.008);
     this.scene.add(scaleShadow);
 
-    // Minimalist Acaia-style digital espresso scale with rounded chamfered chassis
+    // Minimalist Acaia-style digital espresso scale with rounded chamfered chassis (static, no castShadow)
     const scaleBody = new THREE.Mesh(new RoundedBoxGeometry(0.108, 0.015, 0.108, 3, 0.003), scaleMat);
     scaleBody.position.set(0, 0.0075, 0.008);
-    scaleBody.castShadow = true;
     scaleBody.receiveShadow = true;
     this.scene.add(scaleBody);
 
@@ -978,29 +878,97 @@ export class EspressoScene {
     this.scene.add(this.cupGroup);
   }
 
-  updateScaleDisplay(weightGrams: number, seconds: number): void {
-    const secs = Math.min(99.9, Math.max(0, seconds)).toFixed(1).padStart(4, '0');
-    const wt = Math.min(99.9, Math.max(0, weightGrams)).toFixed(1).padStart(4, '0');
-    const key = `${secs}|${wt}`;
-    if (key === this.lastScaleText) return;
+  updateBasketFloor(
+    saturation: number,
+    distributionEvenness: number,
+    colorProgress: number,
+    channelAngle = 0,
+  ): void {
+    if (!this.basketFloorUniforms) return;
+    this.basketFloorUniforms.uSaturation.value = Math.max(0, Math.min(1, saturation));
+    this.basketFloorUniforms.uDistributionEvenness.value = Math.max(
+      0,
+      Math.min(1, distributionEvenness),
+    );
+    this.basketFloorUniforms.uColorProgress.value = Math.max(0, Math.min(1, colorProgress));
+    this.basketFloorUniforms.uChannelAngle.value = channelAngle;
+  }
+
+  updateScaleDisplay(weightGrams: number, seconds: number, force = false): void {
+    const now = performance.now();
+    // Sample/update readout at ~9 Hz during active flow; snap immediately on force or zero/reset
+    if (!force && seconds > 0.05 && now - this.lastScaleSampleMs < 110) {
+      return;
+    }
+
+    const clampedSec = Math.min(99.9, Math.max(0, seconds));
+    const clampedWt = Math.max(-99.9, Math.min(99.9, weightGrams));
+    const neg = clampedWt < -0.04;
+    const absWt = Math.abs(clampedWt);
+
+    const secStr = clampedSec.toFixed(1).padStart(4, '0'); // "00.0"
+    const wtNum = absWt.toFixed(1).padStart(4, '0'); // "00.0"
+    const wtStr = `${neg ? '-' : ' '}${wtNum}`; // " 00.0" or "-62.4"
+
+    const key = `${secStr}|${wtStr}`;
+    if (!force && key === this.lastScaleText) return;
     this.lastScaleText = key;
+    this.lastScaleSampleMs = now;
 
     const ctx = this.scaleDisplayCtx;
-    ctx.fillStyle = '#08080a';
+    ctx.fillStyle = '#070709';
     ctx.fillRect(0, 0, 256, 64);
 
-    ctx.font = '600 28px "SF Mono", ui-monospace, monospace';
-    ctx.textBaseline = 'middle';
+    // Subtle smoked glass bezel highlight
+    ctx.fillStyle = 'rgba(255, 240, 220, 0.03)';
+    ctx.fillRect(0, 0, 256, 2);
 
-    // Left: timer in dim warm amber
-    ctx.fillStyle = '#c89b6e';
+    const y = 14;
+    const h = 34;
+    const w = 17;
+    const thick = 3.2;
+    const gap = 5.5;
+
+    // Left: timer ("00.0s") in warm amber 7-segment LED with 5% ghost unlit segments
+    const timerLit = '#e0a96d';
+    const timerGhost = 'rgba(224, 169, 109, 0.06)';
+    const timerGlow = 'rgba(224, 169, 109, 0.55)';
+    let cx = 12;
+    drawSevenSegDigit(ctx, secStr[0], cx, y, w, h, thick, timerLit, timerGhost, timerGlow);
+    cx += w + gap;
+    drawSevenSegDigit(ctx, secStr[1], cx, y, w, h, thick, timerLit, timerGhost, timerGlow);
+    cx += w + 3.5;
+    // Decimal dot
+    ctx.fillStyle = timerLit;
+    ctx.fillRect(cx, y + h - thick - 1, thick + 0.5, thick + 0.5);
+    cx += thick + 4.5;
+    drawSevenSegDigit(ctx, secStr[3], cx, y, w, h, thick, timerLit, timerGhost, timerGlow);
+    cx += w + 5;
+    ctx.fillStyle = 'rgba(224, 169, 109, 0.72)';
+    ctx.font = '700 15px "SF Mono", ui-monospace, monospace';
     ctx.textAlign = 'left';
-    ctx.fillText(`${secs}s`, 14, 34);
+    ctx.textBaseline = 'alphabetic';
+    ctx.fillText('s', cx, y + h);
 
-    // Right: weight in crisp warm white LED
-    ctx.fillStyle = '#fff3e2';
-    ctx.textAlign = 'right';
-    ctx.fillText(`${wt}g`, 242, 34);
+    // Right: weight (" 36.0g" or "-62.4g") in crisp warm-white LED with 5% ghost segments
+    const wtLit = '#fff4e4';
+    const wtGhost = 'rgba(255, 244, 228, 0.055)';
+    const wtGlow = 'rgba(255, 228, 192, 0.65)';
+    let wx = 126;
+    // Minus sign slot
+    drawSevenSegDigit(ctx, wtStr[0], wx, y, 13, h, thick, wtLit, 'rgba(255, 244, 228, 0.03)', wtGlow);
+    wx += 13 + 4;
+    drawSevenSegDigit(ctx, wtStr[1], wx, y, w, h, thick, wtLit, wtGhost, wtGlow);
+    wx += w + gap;
+    drawSevenSegDigit(ctx, wtStr[2], wx, y, w, h, thick, wtLit, wtGhost, wtGlow);
+    wx += w + 3.5;
+    ctx.fillStyle = wtLit;
+    ctx.fillRect(wx, y + h - thick - 1, thick + 0.5, thick + 0.5);
+    wx += thick + 4.5;
+    drawSevenSegDigit(ctx, wtStr[4], wx, y, w, h, thick, wtLit, wtGhost, wtGlow);
+    wx += w + 5;
+    ctx.fillStyle = 'rgba(255, 244, 228, 0.75)';
+    ctx.fillText('g', wx, y + h);
 
     this.scaleDisplayTex.needsUpdate = true;
   }
@@ -1068,7 +1036,17 @@ export class EspressoScene {
       if (preset !== 'pull') {
         this.pullZoomTarget = 0;
       }
-      this.requestRender(1.2);
+      if (preset === 'result') {
+        // Strict 2.0s autonomous settle/orbit on result screen at <=24 fps, then snap & sleep
+        this.resultEnterTime = performance.now();
+        this.resultSettleUntil = this.resultEnterTime + 2000;
+        this.resultSettled = false;
+        this.activeUntil = 0;
+        this.requestRender(0.05);
+      } else {
+        this.resultSettled = false;
+        this.requestRender(1.2);
+      }
     }
   }
 
@@ -1078,6 +1056,9 @@ export class EspressoScene {
 
   setResultInspectMode(inspecting: boolean): void {
     this.resultInspecting = inspecting;
+    if (this.cameraPreset === 'result') {
+      this.resultSettled = true;
+    }
     this.requestRender(1.0);
   }
 
@@ -1089,7 +1070,8 @@ export class EspressoScene {
       this.scanPitch = Math.max(-0.14, Math.min(0.28, this.scanPitch + dy * 0.0018));
       this.requestRender(0.9);
     } else if (this.cameraPreset === 'result') {
-      // Orbit smoothly around the freshly poured espresso glass to inspect crema & layers
+      // User took control: end autonomous settle and orbit smoothly around the espresso glass
+      this.resultSettled = true;
       this.scanYaw = this.scanYaw - dx * 0.008;
       this.scanPitch = Math.max(-0.06, Math.min(0.35, this.scanPitch + dy * 0.004));
       this.requestRender(0.9);
@@ -1108,13 +1090,21 @@ export class EspressoScene {
       this.pullZoom = 0;
       this.pullZoomTarget = 0;
     }
+    if (preset === 'result') {
+      this.resultEnterTime = performance.now();
+      this.resultSettleUntil = this.resultEnterTime + 2000;
+      this.resultSettled = false;
+      this.activeUntil = 0;
+    } else {
+      this.resultSettled = false;
+    }
     const p = CAMERA_PRESETS[preset];
     this.camera.position.copy(p.position);
     this.currentTarget.copy(p.target);
     this.camera.fov = p.fov;
     this.camera.updateProjectionMatrix();
     this.camera.lookAt(this.currentTarget);
-    this.requestRender(0.4);
+    this.requestRender(preset === 'result' ? 0.05 : 0.4);
   }
 
   setDollyEnabled(enabled: boolean): void {
@@ -1231,11 +1221,11 @@ export class EspressoScene {
         return;
       }
 
-      // Frame-rate governor: 60 FPS max during active interaction; 24 FPS on gently orbiting result card
+      // Frame-rate governor: 60 FPS max during active interaction; strict <=24 FPS during autonomous result settle
       const isActiveSim = this.activityCheck ? this.activityCheck() : false;
-      const isSettledResult =
-        this.cameraPreset === 'result' && !isActiveSim && now > this.activeUntil;
-      const minIntervalMs = isSettledResult ? 1000 / 24 : 1000 / 60;
+      const isResultAutonomous =
+        this.cameraPreset === 'result' && !this.resultSettled && !isActiveSim;
+      const minIntervalMs = isResultAutonomous ? 1000 / 24 : 1000 / 60;
       if (this.lastRenderTime > 0 && now - this.lastRenderTime < minIntervalMs - 0.5) {
         this.rafId = requestAnimationFrame(tick);
         return;
@@ -1296,8 +1286,16 @@ export class EspressoScene {
         // Center the glass vertically when inspecting fullscreen, or raise it into top half above score card
         desiredTarget.y = this.resultInspecting ? 0.048 : 0.022;
         const baseOffset = this._offset.copy(preset.position).sub(this._resultCenter);
-        const orbitAngle =
-          this.scanYaw + (this.dollyEnabled ? Math.sin(this.elapsed * 0.35) * 0.14 : 0);
+        // Gentle damped settle sway only within the strict 2.0s settle window, then rest cleanly at scanYaw
+        const settleRemaining =
+          !this.resultSettled && this.resultSettleUntil > this.resultEnterTime
+            ? Math.max(0, Math.min(1, (this.resultSettleUntil - now) / 2000))
+            : 0;
+        const sway =
+          this.dollyEnabled && settleRemaining > 0
+            ? Math.sin((1 - settleRemaining) * Math.PI) * 0.11
+            : 0;
+        const orbitAngle = this.scanYaw + sway;
         baseOffset.applyAxisAngle(this._yAxis, orbitAngle);
         baseOffset.y = Math.max(0.025, baseOffset.y + this.scanPitch * 0.18);
         desiredPos.set(
@@ -1318,12 +1316,24 @@ export class EspressoScene {
         }
       }
 
-      const lerpAlpha = 1 - Math.exp(-dt * 5.8);
-      this.camera.position.lerp(desiredPos, lerpAlpha);
-      this.currentTarget.lerp(desiredTarget, lerpAlpha);
-      if (Math.abs(this.camera.fov - desiredFov) > 0.04) {
-        this.camera.fov += (desiredFov - this.camera.fov) * lerpAlpha;
-        this.camera.updateProjectionMatrix();
+      if (isResultAutonomous && now >= this.resultSettleUntil) {
+        // Hard 2.0s result sleep deadline: snap to terminal pose and enter idle sleep immediately
+        this.camera.position.copy(desiredPos);
+        this.currentTarget.copy(desiredTarget);
+        if (Math.abs(this.camera.fov - desiredFov) > 0.01) {
+          this.camera.fov = desiredFov;
+          this.camera.updateProjectionMatrix();
+        }
+        this.resultSettled = true;
+        this.activeUntil = 0;
+      } else {
+        const lerpAlpha = 1 - Math.exp(-dt * 5.8);
+        this.camera.position.lerp(desiredPos, lerpAlpha);
+        this.currentTarget.lerp(desiredTarget, lerpAlpha);
+        if (Math.abs(this.camera.fov - desiredFov) > 0.04) {
+          this.camera.fov += (desiredFov - this.camera.fov) * lerpAlpha;
+          this.camera.updateProjectionMatrix();
+        }
       }
       this.camera.lookAt(this.currentTarget);
 
@@ -1350,8 +1360,13 @@ export class EspressoScene {
         this.currentTarget.distanceToSquared(desiredTarget) < 1e-7 &&
         Math.abs(this.camera.fov - desiredFov) <= 0.05 &&
         Math.abs(this.pullZoom - this.pullZoomTarget) <= 0.001;
-      const needsContinuousOrbit = this.cameraPreset === 'result' && this.dollyEnabled;
-      const stillActive = isActiveSim || now < this.activeUntil || !cameraSettled || needsContinuousOrbit;
+      const needsResultSettle =
+        this.cameraPreset === 'result' &&
+        !this.resultSettled &&
+        this.dollyEnabled &&
+        now < this.resultSettleUntil;
+      const stillActive =
+        isActiveSim || now < this.activeUntil || !cameraSettled || needsResultSettle;
 
       if (stillActive) {
         this.rafId = requestAnimationFrame(tick);
@@ -1370,6 +1385,13 @@ export class EspressoScene {
     this.resizeObserver?.disconnect();
     window.removeEventListener('resize', this.handleResize);
     document.removeEventListener('visibilitychange', this.handleVisibilityChange);
+    if (this.machineRig) {
+      this.scene.remove(this.machineRig.root);
+      this.machineRig.dispose();
+      this.machineRig = null;
+    }
+    this.envRenderTarget?.dispose();
+    this.envRenderTarget = null;
     this.disposePostProcessing();
     this.renderer.dispose();
   }
