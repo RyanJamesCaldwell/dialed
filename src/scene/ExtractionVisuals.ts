@@ -48,14 +48,87 @@ const fbm = Fn(([p]: [any]) => {
 });
 
 /**
- * Animated TSL material for the honey-like espresso stream & basket cone.
+ * Animated TSL material for the full-basket converging liquid film & radial rivulets
+ * clinging to the entire 53.6mm perforated underside and feeding inward into the cone.
+ */
+function createBasketFilmMaterial() {
+  const uTime = uniform(0.0);
+  const uCoverage = uniform(0.0);
+  const uColorProgress = uniform(0.35);
+  const uTiger = uniform(0.8);
+
+  const mat = new MeshPhysicalNodeMaterial();
+
+  // CircleGeometry lies in XY before rotateX(+PI/2) or we orient directly:
+  // Use UV centered in [-1, 1] -> r in [0, 1], theta in [-PI, PI]
+  const centered = uv().sub(vec2(0.5, 0.5)).mul(2.0);
+  const r = length(centered);
+  const theta = atan(centered.y, centered.x);
+
+  // Inward-flowing radial veins streaming from the outer perimeter (r -> 1) into the center (r -> 0)
+  const inflowR = r.mul(4.5).add(uTime.mul(1.85));
+  const rivulet1 = fbm(vec2(theta.mul(2.4), inflowR));
+  const rivulet2 = noise2D(vec2(theta.mul(6.5).add(sin(r.mul(7.0)).mul(0.6)), inflowR.mul(1.65)));
+  const radialStreaks = sin(theta.mul(11.0).add(rivulet1.mul(4.2))).mul(0.5).add(0.5);
+
+  // Subtle bulging liquid dome hanging downward from the basket underside (local +Z before rotateX(PI/2) -> world -Y)
+  const edgeFade = smoothstep(1.0, 0.72, r);
+  const domeBulge = pow(clamp(float(1.0).sub(r), 0.0, 1.0), 1.45).mul(0.0028);
+  const veinRelief = rivulet1.mul(0.65).add(radialStreaks.mul(0.35)).mul(0.0009).mul(edgeFade);
+  const dropDepth = domeBulge.add(veinRelief).mul(uCoverage);
+
+  // CircleGeometry faces +Z; we rotateX(+PI/2) so +Z points straight DOWN (-Y world)
+  mat.positionNode = vec3(positionLocal.x, positionLocal.y, positionLocal.z.add(dropDepth));
+
+  // Rich obsidian-espresso veins swirling with mahogany & golden crema streaks
+  const darkEspresso = vec3(0.014, 0.004, 0.001);
+  const mahogany = vec3(0.14, 0.038, 0.008);
+  const goldenCrema = vec3(0.54, 0.25, 0.065);
+  const blond = vec3(0.72, 0.48, 0.22);
+
+  const baseMid = mix(darkEspresso, mahogany, smoothstep(0.0, 0.35, uColorProgress));
+  const baseCol = mix(baseMid, blond, smoothstep(0.6, 1.0, uColorProgress));
+
+  const veinMask = smoothstep(0.36, 0.74, rivulet1.mul(0.55).add(rivulet2.mul(0.25)).add(radialStreaks.mul(0.2)))
+    .mul(uTiger)
+    .mul(float(1.0).sub(smoothstep(0.78, 1.0, uColorProgress)));
+
+  // Darker deep espresso near the perimeter perforations, richer golden veins as they converge inward
+  const edgeDarken = mix(float(1.0), float(0.48), smoothstep(0.55, 0.98, r));
+  mat.colorNode = mix(baseCol, goldenCrema, veinMask.mul(0.82)).mul(edgeDarken);
+
+  // Organic scalloped wet edge so liquid visibly coalesces across the full perforated face
+  const organicEdge = smoothstep(
+    float(1.02),
+    float(0.62),
+    r.sub(rivulet1.mul(0.18)).add(float(1.0).sub(uCoverage).mul(0.65)),
+  );
+  mat.opacityNode = clamp(organicEdge.mul(uCoverage).mul(1.15), 0.0, 0.96);
+  mat.transparent = true;
+  mat.roughnessNode = mix(float(0.05), float(0.14), veinMask);
+  mat.metalnessNode = float(0.02);
+  mat.clearcoat = 1.0;
+  mat.clearcoatRoughness = 0.04;
+  mat.ior = 1.38;
+
+  return {
+    material: mat,
+    uTime,
+    uCoverage,
+    uColorProgress,
+    uTiger,
+  };
+}
+
+/**
+ * Animated TSL material for the honey-like espresso stream & wide converging basket cone.
  */
 function createStreamMaterial() {
   const uTime = uniform(0.0);
   const uColorProgress = uniform(0.35);
   const uTiger = uniform(0.8);
   const uStreamRadius = uniform(0.0028);
-  const uConeFlare = uniform(0.0115);
+  const uConeFlare = uniform(0.0235);
   const uWobble = uniform(0.00055);
   const uLength = uniform(0.075);
 
@@ -65,18 +138,39 @@ function createStreamMaterial() {
   const t = clamp(uv().y, 0.0, 1.0);
   const angle = uv().x.mul(Math.PI * 2.0);
 
-  // Viscous inverted cone near the top (t -> 1), tapering smoothly into a honey rat-tail
-  const coneProfile = pow(smoothstep(0.62, 1.0, t), 2.4).mul(uConeFlare);
-  // Subtle gravity-accelerated thinning toward the bottom
-  const gravityThin = mix(float(0.74), float(1.05), t);
-  // Organic downward-flowing viscosity pulse
-  const pulse = sin(t.mul(16.0).add(uTime.mul(13.5))).mul(0.12).add(1.0);
-  const radius = uStreamRadius.mul(gravityThin).mul(pulse).add(coneProfile);
+  // Two-stage catenoid meniscus that stays cleanly INSIDE the 53.6mm (r=0.0268m) basket rim:
+  // 1) Wide shallow apron hugging the full perforated basket underside (feeds from outer ring!)
+  const wideApron = pow(smoothstep(0.76, 1.0, t), 3.6).mul(uConeFlare);
+  // 2) Viscous converging central shoulder tapering gracefully into the mouse-tail
+  const shoulderCone = pow(smoothstep(0.52, 0.94, t), 2.3).mul(uConeFlare.mul(0.32));
 
-  // Noise-driven lateral wobble (zero at basket attachment, gentle sway mid-stream)
-  const wobbleMask = smoothstep(1.0, 0.72, t).mul(smoothstep(0.0, 0.15, t));
-  const wx = sin(t.mul(9.0).add(uTime.mul(11.0))).mul(uWobble).mul(wobbleMask);
-  const wz = cos(t.mul(7.5).add(uTime.mul(9.2))).mul(uWobble).mul(wobbleMask);
+  // Organic radial rivulet lobing on the upper cone shoulder (periodic in angle -> zero seam)
+  const shoulderMask = smoothstep(0.56, 0.86, t).mul(smoothstep(1.0, 0.92, t));
+  const lobe = sin(angle.mul(6.0).add(uTime.mul(2.1)))
+    .mul(0.055)
+    .add(sin(angle.mul(10.0).sub(uTime.mul(1.65)).add(t.mul(5.0))).mul(0.035))
+    .mul(shoulderMask);
+
+  // Subtle gravity-accelerated thinning toward the bottom + viscous surface-tension beading pulses
+  const gravityThin = mix(float(0.76), float(1.06), t);
+  const pulse = sin(t.mul(17.0).add(uTime.mul(12.5)))
+    .mul(0.085)
+    .add(sin(t.mul(29.0).add(uTime.mul(18.5))).mul(0.038))
+    .add(1.0);
+  const rawRadius = uStreamRadius.mul(gravityThin).mul(pulse).add(wideApron).add(shoulderCone);
+  // Clamp cleanly inside the 0.0256m inner perforated rim so liquid never overhangs the steel basket
+  const radius = clamp(rawRadius.mul(float(1.0).add(lobe)), float(0.0012), float(0.0254));
+
+  // Noise-driven lateral wobble (zero at basket attachment, gentle organic sway mid-stream)
+  const wobbleMask = smoothstep(1.0, 0.72, t).mul(smoothstep(0.0, 0.14, t));
+  const wx = sin(t.mul(8.5).add(uTime.mul(9.8)))
+    .add(cos(t.mul(15.0).add(uTime.mul(6.4))).mul(0.35))
+    .mul(uWobble)
+    .mul(wobbleMask);
+  const wz = cos(t.mul(7.2).add(uTime.mul(8.4)))
+    .add(sin(t.mul(13.0).add(uTime.mul(5.9))).mul(0.35))
+    .mul(uWobble)
+    .mul(wobbleMask);
 
   const displacedX = positionLocal.x.mul(radius).add(wx);
   const displacedZ = positionLocal.z.mul(radius).add(wz);
@@ -84,29 +178,31 @@ function createStreamMaterial() {
 
   mat.positionNode = vec3(displacedX, displacedY, displacedZ);
 
-  // Flowing tiger-striping & color evolution: near-black -> reddish mahogany + gold stripes -> blond
-  const flowCoord = vec2(angle.mul(0.9), t.mul(5.5).add(uTime.mul(4.2)));
-  const stripeNoise = fbm(flowCoord);
-  const fineStreak = noise2D(vec2(angle.mul(3.5), t.mul(14.0).add(uTime.mul(7.5))));
+  // Seamless periodic tiger-striping (uses cos/sin of angle so there is zero UV seam around 360°)
+  const twistAngle = angle.add(t.mul(1.65)).add(sin(t.mul(4.2).add(uTime.mul(2.2))).mul(0.32));
+  const flowT = t.mul(6.2).add(uTime.mul(4.5));
+  const stripeNoise = fbm(vec2(cos(twistAngle).mul(1.65).add(sin(twistAngle).mul(0.85)), flowT));
+  const fineStreak = noise2D(vec2(sin(twistAngle.mul(2.0)).mul(2.4).add(cos(twistAngle.mul(3.0)).mul(1.3)), t.mul(15.0).add(uTime.mul(8.0))));
+  const darkVein = smoothstep(0.55, 0.24, stripeNoise.mul(0.66).add(fineStreak.mul(0.34)));
 
-  const nearBlack = vec3(0.065, 0.022, 0.008);
-  const mahogany = vec3(0.28, 0.095, 0.026);
-  const goldenCrema = vec3(0.76, 0.44, 0.15);
-  const blond = vec3(0.84, 0.65, 0.38);
+  const nearBlack = vec3(0.018, 0.005, 0.0015);
+  const mahogany = vec3(0.18, 0.052, 0.011);
+  const goldenCrema = vec3(0.62, 0.31, 0.085);
+  const blond = vec3(0.76, 0.54, 0.26);
 
-  const baseMid = mix(nearBlack, mahogany, smoothstep(0.0, 0.35, uColorProgress));
-  const baseCol = mix(baseMid, blond, smoothstep(0.55, 1.0, uColorProgress));
+  const baseMid = mix(nearBlack, mahogany, smoothstep(0.0, 0.32, uColorProgress));
+  const baseCol = mix(baseMid, blond, smoothstep(0.58, 1.0, uColorProgress));
 
-  // Tiger-stripe bands appear strongest in mid-extraction
-  const stripeMask = smoothstep(0.42, 0.72, stripeNoise.mul(0.7).add(fineStreak.mul(0.3)))
-    .mul(uTiger)
-    .mul(float(1.0).sub(smoothstep(0.75, 1.0, uColorProgress)));
+  // Tiger-stripe bands appear strongest in mid-extraction, with deep dark espresso veins between golden streaks
+  const stripeStrength = uTiger.mul(float(1.0).sub(smoothstep(0.76, 1.0, uColorProgress)));
+  const goldMask = smoothstep(0.46, 0.76, stripeNoise.mul(0.65).add(fineStreak.mul(0.35))).mul(stripeStrength);
+  const withDarkVeins = mix(baseCol, nearBlack, darkVein.mul(stripeStrength).mul(0.68));
+  mat.colorNode = mix(withDarkVeins, goldenCrema, goldMask.mul(0.88));
 
-  mat.colorNode = mix(baseCol, goldenCrema, stripeMask.mul(0.78));
-  mat.roughnessNode = mix(float(0.06), float(0.14), stripeMask);
+  mat.roughnessNode = mix(float(0.045), float(0.15), goldMask);
   mat.metalnessNode = float(0.02);
   mat.clearcoat = 1.0;
-  mat.clearcoatRoughness = 0.04;
+  mat.clearcoatRoughness = 0.035;
   mat.ior = 1.38;
 
   return {
@@ -220,6 +316,9 @@ export class ExtractionVisuals {
   private beadsData: BeadData[] = [];
   private dummy = new THREE.Object3D();
 
+  private basketFilmMesh: THREE.Mesh;
+  private basketFilmUniforms: ReturnType<typeof createBasketFilmMaterial>;
+
   private streamMesh: THREE.Mesh;
   private streamUniforms: ReturnType<typeof createStreamMaterial>;
 
@@ -240,34 +339,52 @@ export class ExtractionVisuals {
   private readonly basketY = EspressoScene.BASKET_BOTTOM_Y;
 
   constructor(scene: THREE.Scene) {
-    // 1. Pre-infusion espresso beads across basket floor
-    const beadGeo = new THREE.SphereGeometry(0.0018, 12, 10);
+    // 1. Pre-infusion & perimeter-feeding espresso beads across the ENTIRE 53.6mm basket floor
+    const beadGeo = new THREE.SphereGeometry(0.00175, 12, 10);
     const beadMat = new THREE.MeshPhysicalMaterial({
-      color: 0x260c04,
-      roughness: 0.06,
+      color: 0x220a03,
+      roughness: 0.055,
       metalness: 0.02,
       clearcoat: 1.0,
-      clearcoatRoughness: 0.04,
+      clearcoatRoughness: 0.035,
     });
-    const beadCount = 28;
+    const beadCount = 56;
     this.beadsMesh = new THREE.InstancedMesh(beadGeo, beadMat, beadCount);
     this.beadsMesh.frustumCulled = false;
 
-    for (let i = 0; i < beadCount; i++) {
-      const ring = i < 6 ? 0.0055 : i < 16 ? 0.012 : 0.0185;
-      const countInRing = i < 6 ? 6 : i < 16 ? 10 : 12;
-      const idx = i < 6 ? i : i < 16 ? i - 6 : i - 16;
-      this.beadsData.push({
-        baseAngle: (idx / countInRing) * Math.PI * 2 + (i % 3) * 0.25,
-        baseRadius: ring + ((i * 17) % 5) * 0.0005,
-        phase: (i * 0.73) % (Math.PI * 2),
-        size: 0.75 + ((i * 29) % 10) * 0.06,
-      });
+    const ringDefs = [
+      { r: 0.0055, n: 6 },
+      { r: 0.0112, n: 12 },
+      { r: 0.0172, n: 16 },
+      { r: 0.0232, n: 22 },
+    ];
+    let bIdx = 0;
+    for (let ri = 0; ri < ringDefs.length; ri++) {
+      const def = ringDefs[ri];
+      for (let k = 0; k < def.n; k++) {
+        this.beadsData.push({
+          baseAngle: (k / def.n) * Math.PI * 2 + (ri % 2) * 0.22 + ((bIdx * 7) % 5) * 0.04,
+          baseRadius: def.r + ((bIdx * 17) % 5) * 0.00045,
+          phase: (bIdx * 0.67) % (Math.PI * 2),
+          size: 0.72 + ((bIdx * 29) % 10) * 0.06,
+        });
+        bIdx++;
+      }
     }
     this.group.add(this.beadsMesh);
 
-    // 2. Animated honey-like espresso stream + cone (unit cylinder shifted so y in [0, 1])
-    const streamGeo = new THREE.CylinderGeometry(1.0, 1.0, 1.0, 24, 48, true);
+    // 1b. Full-basket converging wet liquid film & radial rivulets clinging across the 53.6mm underside
+    const filmGeo = new THREE.CircleGeometry(0.0265, 64);
+    this.basketFilmUniforms = createBasketFilmMaterial();
+    this.basketFilmMesh = new THREE.Mesh(filmGeo, this.basketFilmUniforms.material);
+    this.basketFilmMesh.rotation.x = Math.PI / 2;
+    this.basketFilmMesh.position.y = this.basketY - 0.00035;
+    this.basketFilmMesh.visible = false;
+    this.basketFilmMesh.frustumCulled = false;
+    this.group.add(this.basketFilmMesh);
+
+    // 2. Animated honey-like espresso stream + wide converging cone (unit cylinder shifted so y in [0, 1])
+    const streamGeo = new THREE.CylinderGeometry(1.0, 1.0, 1.0, 40, 64, true);
     streamGeo.translate(0, 0.5, 0);
     this.streamUniforms = createStreamMaterial();
     this.streamMesh = new THREE.Mesh(streamGeo, this.streamUniforms.material);
@@ -383,17 +500,33 @@ export class ExtractionVisuals {
     this.cremaUniforms.uColorProgress.value = shot.colorProgress;
     this.cremaUniforms.uImpactIntensity.value = activeImpact;
 
-    // Update beads on basket underside
+    // Update full-basket converging liquid film (covers entire 53.6mm perforated face)
+    const filmCoverage =
+      shot.streamStage === 'beads'
+        ? Math.min(0.62, Math.max(0, (shot.saturation - 0.32) / 0.42))
+        : shot.streamStage === 'cone'
+          ? 0.62 + 0.34 * Math.min(1, (shot.saturation - 0.7) / 0.22)
+          : shot.streamStage === 'stream'
+            ? 0.98
+            : 0;
+    this.basketFilmMesh.visible = filmCoverage > 0.02;
+    if (this.basketFilmMesh.visible) {
+      this.basketFilmUniforms.uTime.value = elapsed;
+      this.basketFilmUniforms.uCoverage.value = filmCoverage;
+      this.basketFilmUniforms.uColorProgress.value = shot.colorProgress;
+      this.basketFilmUniforms.uTiger.value = shot.tigerStriping;
+    }
+
+    // Update beads across the entire 53.6mm basket floor — outer rings continuously glide inward to feed the cone
     const beadActivity =
       shot.streamStage === 'beads'
-        ? Math.min(1, (shot.saturation - 0.35) / 0.35)
+        ? Math.min(1, (shot.saturation - 0.3) / 0.38)
         : shot.streamStage === 'cone'
-          ? 0.85
+          ? 0.92
           : shot.streamStage === 'stream'
-            ? 0.45
+            ? 0.65
             : 0;
 
-    // Pull beads inward as cone forms; skip matrix uploads completely when inactive
     if (beadActivity <= 0.02) {
       if (this.beadsWereVisible) {
         this.beadsMesh.count = 0;
@@ -401,20 +534,28 @@ export class ExtractionVisuals {
         this.beadsWereVisible = false;
       }
     } else {
-      const pullIn =
-        shot.streamStage === 'stream' ? 0.62 : shot.streamStage === 'cone' ? 0.4 : 0.0;
+      const streaming = shot.streamStage === 'stream';
+      const coning = shot.streamStage === 'cone';
       this.beadsMesh.count = this.beadsData.length;
       this.beadsMesh.visible = true;
       for (let i = 0; i < this.beadsData.length; i++) {
         const b = this.beadsData[i];
-        const r = b.baseRadius * (1 - pullIn);
-        const swell = b.size * beadActivity * (0.8 + 0.25 * Math.sin(elapsed * 5.0 + b.phase));
+        // During cone/stream, beads cyclically travel inward from their outer perforation ring toward the central cone
+        const cycle = (elapsed * (streaming ? 0.52 : 0.28) + b.phase * 0.16) % 1;
+        const r = streaming || coning
+          ? b.baseRadius * (1.0 - cycle * (streaming ? 0.56 : 0.34))
+          : b.baseRadius;
+        const cycleFade = streaming || coning ? Math.sin(cycle * Math.PI) : 1.0;
+        const swell = b.size * beadActivity * (0.68 + 0.38 * cycleFade) * (0.85 + 0.18 * Math.sin(elapsed * 5.2 + b.phase));
+        // Follow the gentle downward liquid belly curvature as droplets converge inward
+        const rNorm = Math.min(1, r / 0.0265);
+        const bellyDrop = (1 - rNorm) * (1 - rNorm) * 0.0022 * filmCoverage;
         this.dummy.position.set(
           Math.cos(b.baseAngle) * r,
-          this.basketY - 0.0008 * swell,
+          this.basketY - 0.0007 * swell - bellyDrop,
           Math.sin(b.baseAngle) * r,
         );
-        this.dummy.scale.set(swell, swell * 1.25, swell);
+        this.dummy.scale.set(swell * 1.15, swell * 1.1, swell * 1.15);
         this.dummy.updateMatrix();
         this.beadsMesh.setMatrixAt(i, this.dummy.matrix);
       }
@@ -422,7 +563,7 @@ export class ExtractionVisuals {
       this.beadsWereVisible = true;
     }
 
-    // Update main honey-like stream + cone mesh
+    // Update main honey-like stream + wide full-basket converging cone
     const showStream = shot.streamStage === 'cone' || shot.streamStage === 'stream';
     this.streamMesh.visible = showStream;
     if (showStream) {
@@ -439,13 +580,13 @@ export class ExtractionVisuals {
       this.streamUniforms.uColorProgress.value = shot.colorProgress;
       this.streamUniforms.uTiger.value = shot.tigerStriping;
 
-      // Healthy viscous stream is thicker (~2.9mm); channeling makes it thinner & jitterier!
-      const flowScale = Math.min(1.3, Math.max(0.55, Math.sqrt(shot.flowRateGps / 1.4)));
+      // Healthy viscous stream (~2.9mm tail) fed by a full-basket ~47mm converging meniscus
+      const flowScale = Math.min(1.28, Math.max(0.58, Math.sqrt(shot.flowRateGps / 1.4)));
       const thinFromChannel = 1 - shot.channeling * 0.42;
-      this.streamUniforms.uStreamRadius.value = 0.0029 * flowScale * thinFromChannel;
+      this.streamUniforms.uStreamRadius.value = 0.00285 * flowScale * thinFromChannel;
       this.streamUniforms.uConeFlare.value =
-        (shot.streamStage === 'cone' ? 0.0135 : 0.011) * (1 - shot.channeling * 0.35);
-      this.streamUniforms.uWobble.value = 0.00045 + shot.channeling * 0.0014;
+        (shot.streamStage === 'cone' ? 0.0176 : 0.0168) * (1 - shot.channeling * 0.32);
+      this.streamUniforms.uWobble.value = 0.00042 + shot.channeling * 0.00145;
     }
 
     // Update channeling sideways spurting jets

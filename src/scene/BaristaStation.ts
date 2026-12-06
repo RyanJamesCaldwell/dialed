@@ -717,7 +717,7 @@ export class BaristaStation {
     this.activeTransfer = {
       direction,
       elapsed: 0,
-      duration: beanCount <= 4 ? 0.56 : 0.88,
+      duration: beanCount <= 4 ? 1.05 : 1.55,
       totalBeans: beanCount,
       transferredSoFar: 0,
       spawnAccum: 0,
@@ -738,15 +738,15 @@ export class BaristaStation {
           origin.z + (Math.random() - 0.5) * 0.011,
         );
         b.vel.set(
-          (Math.random() - 0.5) * 0.032,
-          -0.06 - Math.random() * 0.05,
-          (Math.random() - 0.5) * 0.032,
+          (Math.random() - 0.5) * 0.026,
+          -0.025 - Math.random() * 0.03,
+          (Math.random() - 0.5) * 0.026,
         );
         b.rot.set(Math.random() * 6, Math.random() * 6, Math.random() * 6);
         b.rotVel.set(
-          (Math.random() - 0.5) * 12,
-          (Math.random() - 0.5) * 12,
-          (Math.random() - 0.5) * 12,
+          (Math.random() - 0.5) * 9,
+          (Math.random() - 0.5) * 9,
+          (Math.random() - 0.5) * 9,
         );
         b.floorY = floorY;
         spawned++;
@@ -853,41 +853,41 @@ export class BaristaStation {
       let rotY = -0.32;
       const visualScoopCap = Math.min(this.maxScoopBeans, Math.max(4, Math.round(tr.totalBeans * 0.5)));
 
-      if (t < 0.26) {
-        const u = t / 0.26;
+      if (t < 0.24) {
+        const u = t / 0.24;
         const ease = u * u * (3 - 2 * u);
         pos.lerpVectors(restPos, srcDip, ease);
         rotZ = THREE.MathUtils.lerp(-0.18, isToCup ? 0.34 : 0.24, ease);
         rotY = THREE.MathUtils.lerp(-0.32, isToCup ? -0.15 : 0.25, ease);
-        this.scoopBeans.count = u > 0.55 ? Math.round(((u - 0.55) / 0.45) * visualScoopCap) : 0;
+        this.scoopBeans.count = u > 0.5 ? Math.round(((u - 0.5) / 0.5) * visualScoopCap) : 0;
 
         if (!isToCup && u > 0.65 && tr.transferredSoFar === 0) {
           tr.transferredSoFar = tr.totalBeans;
           tr.onDeltaBeans(-tr.totalBeans);
         }
-      } else if (t < 0.58) {
-        const u = (t - 0.26) / 0.32;
+      } else if (t < 0.5) {
+        const u = (t - 0.24) / 0.26;
         const ease = u * u * (3 - 2 * u);
         pos.lerpVectors(srcAbove, dstAbove, ease);
-        pos.y += Math.sin(u * Math.PI) * 0.022;
-        if (u < 0.25) {
-          pos.lerpVectors(srcDip, pos, u / 0.25);
+        pos.y += Math.sin(u * Math.PI) * 0.026;
+        if (u < 0.28) {
+          pos.lerpVectors(srcDip, pos, u / 0.28);
         }
         rotZ = THREE.MathUtils.lerp(0.15, -0.05, ease);
         rotY = THREE.MathUtils.lerp(isToCup ? -0.15 : 0.25, isToCup ? 0.12 : -0.18, ease);
         this.scoopBeans.count = visualScoopCap;
       } else if (t < 0.84) {
-        const u = (t - 0.58) / 0.26;
+        const u = (t - 0.5) / 0.34;
         const tilt = Math.sin(u * Math.PI);
         pos.copy(dstAbove);
-        pos.y += Math.sin(elapsed * 22) * 0.0018;
-        rotZ = isToCup ? -0.92 * tilt : 0.88 * tilt;
+        pos.y += Math.sin(elapsed * 15) * 0.0022;
+        rotZ = isToCup ? -0.96 * tilt : 0.9 * tilt;
         rotY = isToCup ? 0.12 : -0.18;
 
-        const remainingFrac = Math.max(0, 1 - u * 1.15);
+        const remainingFrac = Math.max(0, 1 - u * 1.12);
         this.scoopBeans.count = Math.round(visualScoopCap * remainingFrac);
 
-        tr.spawnAccum += dt * (tr.totalBeans / (tr.duration * 0.26));
+        tr.spawnAccum += dt * (tr.totalBeans / (tr.duration * 0.34));
         const emitCount = Math.floor(tr.spawnAccum);
         if (emitCount > 0) {
           tr.spawnAccum -= emitCount;
@@ -895,7 +895,7 @@ export class BaristaStation {
           const floorY = isToCup
             ? BaristaStation.SCALE_POS.y + 0.028 + (visibleCupBeans / this.maxCupBeans) * 0.032
             : BaristaStation.CANISTER_POS.y + 0.072;
-          this.spawnFallingBeans(lipOrigin, floorY, Math.min(4, emitCount));
+          this.spawnFallingBeans(lipOrigin, floorY, Math.min(3, emitCount));
         }
 
         if (isToCup) {
@@ -939,7 +939,7 @@ export class BaristaStation {
     for (let i = 0; i < this.fallingBeans.length; i++) {
       const b = this.fallingBeans[i];
       if (!b.active) continue;
-      b.vel.y -= 2.8 * dt;
+      b.vel.y -= 1.45 * dt;
       b.pos.addScaledVector(b.vel, dt);
       b.rot.x += b.rotVel.x * dt;
       b.rot.y += b.rotVel.y * dt;
