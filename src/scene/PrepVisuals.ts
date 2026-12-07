@@ -10,6 +10,7 @@ import {
 import { EspressoScene } from './EspressoScene';
 import { BaristaStation } from './BaristaStation';
 import type { PrepState } from '../sim/extraction';
+import { angleToSectorIndex } from '../sim/wdt';
 
 export type GamePhase = 'dose' | 'grind' | 'distribute' | 'tamp' | 'lockin' | 'pull' | 'result';
 
@@ -362,7 +363,10 @@ export class PrepVisuals {
         this.wasGroundsVisible = false;
       }
     } else {
-      const puckKey = `${groundFill.toFixed(3)}|${prep.doseGrams.toFixed(2)}|${prep.distribution.toFixed(3)}|${compressed.toFixed(3)}|${tiltSlope.toFixed(4)}|${prep.tiltAngleRad.toFixed(2)}`;
+      const sectorsKey = prep.wdtSectors
+        ? prep.wdtSectors.map((v) => Math.round(v * 20)).join(',')
+        : '';
+      const puckKey = `${groundFill.toFixed(3)}|${prep.doseGrams.toFixed(2)}|${prep.distribution.toFixed(3)}|${compressed.toFixed(3)}|${tiltSlope.toFixed(4)}|${prep.tiltAngleRad.toFixed(2)}|${sectorsKey}`;
       if (puckKey !== this.lastPuckKey || !this.wasGroundsVisible) {
         this.lastPuckKey = puckKey;
         this.wasGroundsVisible = true;
@@ -398,12 +402,23 @@ export class PrepVisuals {
         posAttr.needsUpdate = true;
         this.groundsGeo.computeVertexNormals();
 
-        // Dissolve 3D micro-clumps genuinely to zero as WDT approaches "Silky Level" (0.94+)
-        const clumpRemain =
+        // Dissolve 3D micro-clumps per WDT sector so un-raked zones stay visibly clumpy
+        const sectors = prep.wdtSectors;
+        const globalClumpRemain =
           (1 - THREE.MathUtils.smoothstep(prep.distribution, 0.25, 0.94)) * (1 - compressed * 0.92);
-        const visibleClumps = Math.round(this.clumps.length * groundFill * clumpRemain);
-        for (let i = 0; i < visibleClumps; i++) {
+        const maxPool = Math.round(this.clumps.length * groundFill);
+        let anyVisible = false;
+        let highWater = 0;
+        for (let i = 0; i < maxPool; i++) {
           const c = this.clumps[i];
+          const localCov = sectors ? sectors[angleToSectorIndex(Math.atan2(-c.z, c.x))] ?? prep.distribution : prep.distribution;
+          const localRemain = sectors
+            ? (1 - THREE.MathUtils.smoothstep(localCov, 0.2, 0.92)) * (1 - compressed * 0.92)
+            : globalClumpRemain;
+          if (localRemain <= 0.03 || (!sectors && i >= Math.round(maxPool * globalClumpRemain))) {
+            this.clumpMesh.setMatrixAt(i, this.zeroMatrix);
+            continue;
+          }
           const rPeak = Math.min(1, Math.hypot(c.x - peakX, c.z - peakZ) / 0.031);
           const mound = Math.max(0, 1 - rPeak * rPeak) * moundAmp * (1.0 + 0.18 * peakBias);
           const clumps =
@@ -416,19 +431,21 @@ export class PrepVisuals {
 
           this.dummy.position.set(c.x, surfY + 0.00025, c.z);
           this.dummy.rotation.set(c.rotX, c.rotY, 0);
-          const s = c.scale * (0.18 + clumpRemain * 0.85);
-          this.dummy.scale.set(s, s * (0.25 + clumpRemain * 0.55), s);
+          const s = c.scale * (0.18 + localRemain * 0.85);
+          this.dummy.scale.set(s, s * (0.25 + localRemain * 0.55), s);
           this.dummy.updateMatrix();
           this.clumpMesh.setMatrixAt(i, this.dummy.matrix);
+          anyVisible = true;
+          highWater = i + 1;
         }
-        for (let i = visibleClumps; i < this.lastVisibleClumps; i++) {
+        for (let i = maxPool; i < this.lastVisibleClumps; i++) {
           this.clumpMesh.setMatrixAt(i, this.zeroMatrix);
         }
-        if (visibleClumps > 0 || this.lastVisibleClumps > 0) {
+        if (anyVisible || this.lastVisibleClumps > 0) {
           this.clumpMesh.instanceMatrix.needsUpdate = true;
         }
-        this.clumpMesh.visible = visibleClumps > 0;
-        this.lastVisibleClumps = visibleClumps;
+        this.clumpMesh.visible = anyVisible;
+        this.lastVisibleClumps = Math.max(highWater, maxPool);
       }
     }
 

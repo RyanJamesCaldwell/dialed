@@ -8,6 +8,22 @@ import {
 } from '../src/sim/extraction';
 import { getMachineProfile, MACHINE_ORDER, MACHINES } from '../src/sim/machines';
 import { gradeShot } from '../src/sim/grading';
+import {
+  applyBagToPrep,
+  createBagSession,
+  createBeanBag,
+  recordShotInBag,
+  type BeanBag,
+} from '../src/sim/beans';
+import {
+  angleToSectorIndex,
+  applyWdtStroke,
+  computeWdtDistribution,
+  createWdtState,
+  getWdtWeakSpot,
+  sectorIndexToAngle,
+  WDT_SECTOR_COUNT,
+} from '../src/sim/wdt';
 
 function simulatePull(prep: PrepState, durationSec: number, dt = 0.05) {
   const shot = createInitialShotState(prep);
@@ -157,5 +173,83 @@ describe('extraction simulation', () => {
     const fullFlow = simulatePull({ ...createDefaultPrep(), machineId: 'e61-bianca', flowControl: 1.0 }, 10);
     const throttled = simulatePull({ ...createDefaultPrep(), machineId: 'e61-bianca', flowControl: 0.5 }, 10);
     expect(throttled.pressureBar).toBeLessThan(fullFlow.pressureBar * 0.6);
+  });
+
+  it('uses per-bag sweetSpotGrind and roast targets for extraction and grading', () => {
+    const lightBag: BeanBag = {
+      id: 'ethiopia-guji',
+      name: 'Ethiopia Guji',
+      roast: 'light',
+      notes: 'Jasmine',
+      sweetSpotGrind: 2.4,
+      targetDose: 18.0,
+      targetRatio: 2.4,
+      targetTimeMin: 28,
+      targetTimeMax: 33,
+      dialBudget: 4,
+    };
+
+    // At the old hardcoded 3.5 grind, a 2.4 light roast runs way too fast
+    const wrongGrindPrep = applyBagToPrep({ ...createDefaultPrep(), grindSetting: 3.5 }, lightBag);
+    const fastShot = simulatePull(wrongGrindPrep, 18);
+    const fastGrade = gradeShot(fastShot, wrongGrindPrep);
+    expect(fastGrade.score).toBeLessThan(75);
+    expect(fastGrade.verdict.toLowerCase()).toContain('try finer');
+
+    // Dialed in at 2.4 for ~31.5s hits ~1:2.4 (43g) with a God Shot score
+    const dialedPrep = applyBagToPrep({ ...createDefaultPrep(), grindSetting: 2.4 }, lightBag);
+    const dialedShot = simulatePull(dialedPrep, 31.5);
+    const dialedGrade = gradeShot(dialedShot, dialedPrep);
+    expect(dialedGrade.score).toBeGreaterThanOrEqual(90);
+    expect(dialedGrade.tier).toBe('GOD SHOT');
+  });
+
+  it('tracks bag dial-in session history, persists last grind, and avoids repeating the same bag', () => {
+    const bag1 = createBeanBag(() => 0.1);
+    const bag2 = createBeanBag(() => 0.1, bag1.id);
+    expect(bag2.id).not.toBe(bag1.id);
+
+    const session = createBagSession(bag1);
+    const prep = applyBagToPrep({ ...createDefaultPrep(), grindSetting: bag1.sweetSpotGrind }, bag1);
+    const shot = simulatePull(prep, (bag1.targetTimeMin + bag1.targetTimeMax) / 2);
+    const grade = gradeShot(shot, prep);
+
+    const log = recordShotInBag(session, prep, grade);
+    expect(log.shotNumber).toBe(1);
+    expect(session.lastGrindSetting).toBe(bag1.sweetSpotGrind);
+    expect(session.bestScore).toBe(grade.score);
+  });
+
+  it('tracks spatial WDT coverage by sector and channels at an un-raked sector', () => {
+    const wdt = createWdtState(() => 0.5);
+    // Rake 5 of the 6 sectors thoroughly, deliberately skipping sector 3 (9 o'clock = PI)
+    for (let s = 0; s < WDT_SECTOR_COUNT; s++) {
+      if (s === 3) continue;
+      const angle = sectorIndexToAngle(s);
+      for (let step = 0; step < 12; step++) {
+        const a = angle + (step % 2 === 0 ? -0.18 : 0.18);
+        const nx = Math.cos(a) * 0.7;
+        const ny = -Math.sin(a) * 0.7; // screen Y down
+        applyWdtStroke(wdt, nx, ny);
+      }
+    }
+
+    const weak = getWdtWeakSpot(wdt);
+    expect(weak.sectorIndex).toBe(3);
+    expect(angleToSectorIndex(weak.angleRad)).toBe(3);
+    expect(angleToClockHour(weak.angleRad)).toBe(9);
+    expect(computeWdtDistribution(wdt)).toBeLessThan(0.7);
+
+    // Even with a level tamp, the un-raked sector causes channeling at 9 o'clock
+    const prep: PrepState = {
+      ...createDefaultPrep(),
+      distribution: computeWdtDistribution(wdt),
+      wdtSectors: [...wdt.sectors],
+      tampTilt: 0,
+      tiltAngleRad: weak.angleRad,
+    };
+    const shot = simulatePull(prep, 24);
+    expect(shot.peakChanneling).toBeGreaterThan(0.24);
+    expect(shot.channelClockHour).toBe(9);
   });
 });

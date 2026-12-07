@@ -17,6 +17,16 @@ export interface PrepState {
   machineId?: MachineId;
   /** Optional flow-paddle / lever scalar (defaults to 1.0) */
   flowControl?: number;
+  /** Optional hidden bag sweet-spot grind setting (defaults to 3.5) */
+  sweetSpotGrind?: number;
+  /** Optional target brew ratio yield/dose (defaults to 2.0) */
+  targetRatio?: number;
+  /** Optional target extraction time window minimum in seconds (defaults to 25) */
+  targetTimeMin?: number;
+  /** Optional target extraction time window maximum in seconds (defaults to 30) */
+  targetTimeMax?: number;
+  /** Optional per-sector WDT coverage (0..1 per angular sector) for spatial 3D clump visuals */
+  wdtSectors?: number[];
 }
 
 export type ShotParams = PrepState;
@@ -120,20 +130,27 @@ function clamp(v: number, lo: number, hi: number): number {
 export function computePuckPhysics(prep: PrepState) {
   const doseFactor = Math.pow(clamp(prep.doseGrams, 14, 22) / 18.0, 1.85);
 
-  // Exponential resistance curve around grind 3.5 (finer = dramatically higher resistance)
-  const grindDelta = 3.5 - clamp(prep.grindSetting, 1.0, 9.0);
+  // Exponential resistance curve around the bag's sweet-spot grind (finer = dramatically higher resistance)
+  const sweetSpot = clamp(prep.sweetSpotGrind ?? 3.5, 1.0, 9.0);
+  const grindDelta = sweetSpot - clamp(prep.grindSetting, 1.0, 9.0);
   const grindFactor = Math.exp(grindDelta * 0.56);
 
   // Proper tamping compacts the puck; under-tamping lowers resistance and risks channeling
   const tampCompaction = 0.52 + 0.55 * clamp(prep.tampPressure, 0, 1);
 
-  // Channeling propensity from uneven WDT distribution, tilted tamp, or very weak tamp
+  // Channeling propensity from uneven WDT distribution, localized un-raked WDT pocket, tilted tamp, or very weak tamp
   const distDeficit = clamp(1 - prep.distribution, 0, 1);
+  const weakSectorDeficit =
+    prep.wdtSectors && prep.wdtSectors.length > 0
+      ? clamp(0.85 - Math.min(...prep.wdtSectors), 0, 0.85) / 0.85
+      : 0;
   const tiltDeficit = clamp(prep.tampTilt, 0, 1);
   const weakTampDeficit = clamp((0.45 - prep.tampPressure) / 0.45, 0, 1);
 
   const rawChannelRisk = clamp(
-    distDeficit * 0.72 + tiltDeficit * 0.85 + weakTampDeficit * 0.35,
+    Math.max(distDeficit * 0.72, weakSectorDeficit * 0.78) +
+      tiltDeficit * 0.85 +
+      weakTampDeficit * 0.35,
     0,
     1,
   );
@@ -235,11 +252,13 @@ export function stepExtraction(
 
     // 6. Color progression (near-black -> dark mahogany w/ tiger stripes -> blond)
     const ratio = shot.yieldGrams / Math.max(prep.doseGrams, 1);
+    const ratioScale = (prep.targetRatio ?? 2.0) / 2.0;
+    const normRatio = ratio / Math.max(ratioScale, 0.5);
     const channelPaleBoost = shot.channeling * 0.34;
-    shot.colorProgress = clamp(ratio / 2.65 + channelPaleBoost, 0, 1);
+    shot.colorProgress = clamp(normRatio / 2.65 + channelPaleBoost, 0, 1);
 
-    // Tiger striping peaks during balanced 1:0.4 to 1:1.8 extraction when pressure is ~8-9.5 bar & low channeling
-    const ratioBand = Math.exp(-Math.pow((ratio - 1.1) / 0.65, 2));
+    // Tiger striping peaks during balanced extraction when pressure is ~8-9.5 bar & low channeling
+    const ratioBand = Math.exp(-Math.pow((normRatio - 1.1) / 0.65, 2));
     const pressureSweet = 1 - clamp(Math.abs(shot.pressureBar - 8.8) / 4.5, 0, 1);
     shot.tigerStriping = clamp(
       ratioBand * pressureSweet * (1 - shot.channeling * 0.85),

@@ -32,17 +32,21 @@ export function gradeShot(shot: ShotState, prep: PrepState): ShotGrade {
   const ratio = yieldG / dose;
   const ratioText = `1:${ratio.toFixed(1)}`;
 
-  // 1. Ratio score: target 2.0 (18g -> 36g), generous 1.85-2.15 band
-  const ratioErr = Math.abs(ratio - 2.0);
+  const targetRatio = prep.targetRatio ?? 2.0;
+  const targetTimeMin = prep.targetTimeMin ?? 25;
+  const targetTimeMax = prep.targetTimeMax ?? 30;
+
+  // 1. Ratio score: target bag ratio (default 2.0 -> 18g to 36g)
+  const ratioErr = Math.abs(ratio - targetRatio);
   const ratioScore =
     yieldG < 4
       ? 0
       : clamp(Math.round(100 * Math.exp(-Math.pow(ratioErr / 0.65, 1.8))), 0, 100);
 
-  // 2. Time score: target 25-30s (center 27.5s)
+  // 2. Time score: target bag time window (default 25-30s)
   let timeErr = 0;
-  if (timeSec < 25) timeErr = 25 - timeSec;
-  else if (timeSec > 30) timeErr = timeSec - 30;
+  if (timeSec < targetTimeMin) timeErr = targetTimeMin - timeSec;
+  else if (timeSec > targetTimeMax) timeErr = timeSec - targetTimeMax;
   const timeScore =
     timeSec < 4
       ? 0
@@ -94,7 +98,10 @@ export function gradeShot(shot: ShotState, prep: PrepState): ShotGrade {
   const verdict = buildVerdict({
     total,
     ratio,
+    targetRatio,
     timeSec,
+    targetTimeMin,
+    targetTimeMax,
     yieldG,
     channeled,
     channelClockText,
@@ -126,7 +133,10 @@ export function gradeShot(shot: ShotState, prep: PrepState): ShotGrade {
 function buildVerdict(ctx: {
   total: number;
   ratio: number;
+  targetRatio: number;
   timeSec: number;
+  targetTimeMin: number;
+  targetTimeMax: number;
   yieldG: number;
   channeled: boolean;
   channelClockText: string | null;
@@ -135,7 +145,7 @@ function buildVerdict(ctx: {
   blond: boolean;
 }): string {
   if (ctx.yieldG < 6) {
-    return 'Choked — grind too fine, barely a drop.';
+    return 'Choked — grind too fine, try coarser.';
   }
 
   if (ctx.total >= 90) {
@@ -145,11 +155,15 @@ function buildVerdict(ctx: {
   }
 
   const parts: string[] = [];
+  const fastThreshold = ctx.targetTimeMin - 3;
+  const slowThreshold = ctx.targetTimeMax + 4;
+  const shortRatio = ctx.targetRatio - 0.35;
+  const longRatio = ctx.targetRatio + 0.4;
 
   // Flavor / extraction note
-  if (ctx.timeSec < 21 || ctx.ratio < 1.55) {
+  if (ctx.timeSec < ctx.targetTimeMin - 4 || ctx.ratio < ctx.targetRatio - 0.45) {
     parts.push('Sour');
-  } else if (ctx.timeSec > 34 || ctx.ratio > 2.55 || ctx.blond) {
+  } else if (ctx.timeSec > slowThreshold || ctx.ratio > ctx.targetRatio + 0.55 || ctx.blond) {
     parts.push('Bitter');
   } else if (ctx.total >= 78) {
     parts.push('Sweet');
@@ -157,14 +171,14 @@ function buildVerdict(ctx: {
     parts.push('Astringent');
   }
 
-  // Flow / timing diagnosis
-  if (ctx.timeSec < 22) {
-    parts.push('ran fast');
-  } else if (ctx.timeSec > 34) {
-    parts.push('choked slow');
-  } else if (ctx.ratio < 1.65) {
+  // Flow / timing diagnosis with actionable grind cue
+  if (ctx.timeSec < fastThreshold) {
+    parts.push('ran fast (try finer)');
+  } else if (ctx.timeSec > slowThreshold) {
+    parts.push('choked slow (try coarser)');
+  } else if (ctx.ratio < shortRatio) {
     parts.push('pulled short');
-  } else if (ctx.ratio > 2.4) {
+  } else if (ctx.ratio > longRatio) {
     parts.push('blonded out');
   } else if (ctx.dose < 17.0) {
     parts.push('under-dosed');

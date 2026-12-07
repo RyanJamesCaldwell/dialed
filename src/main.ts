@@ -12,6 +12,23 @@ import {
 } from './sim/extraction';
 import { MACHINE_ORDER, getMachineProfile, type MachineId } from './sim/machines';
 import { gradeShot } from './sim/grading';
+import {
+  applyBagToPrep,
+  createBagSession,
+  createBeanBag,
+  formatRoastLabel,
+  recordShotInBag,
+  type BagSession,
+} from './sim/beans';
+import {
+  applyWdtStroke,
+  computeWdtDistribution,
+  createWdtState,
+  getWdtWeakSpot,
+  resetWdtStrokeCursor,
+  WDT_SECTOR_COUNT,
+  type WdtState,
+} from './sim/wdt';
 import { renderResultCard } from './ui/resultCard';
 
 const canvas = document.getElementById('scene-canvas') as HTMLCanvasElement;
@@ -40,17 +57,24 @@ let baristaStation: BaristaStation;
 
 let phase: GamePhase = 'dose';
 let machineId: MachineId = 'e61-bianca';
+let bagSession: BagSession = createBagSession();
+let wdtState: WdtState = createWdtState();
+let wdtWeakAngleRad = getWdtWeakSpot(wdtState).angleRad;
 let cupBeanCount = 0; // Exact integer bean count (1 bean = 0.13g) -> zero 120Hz ProMotion rounding bugs!
-let prep: PrepState = {
-  ...createDefaultPrep(),
-  machineId,
-  doseGrams: 0.0,
-  grindSetting: 4.2,
-  distribution: 0.18,
-  tampPressure: 0.0,
-  tampTilt: 0.0,
-  tiltAngleRad: Math.PI,
-};
+let prep: PrepState = applyBagToPrep(
+  {
+    ...createDefaultPrep(),
+    machineId,
+    doseGrams: 0.0,
+    grindSetting: bagSession.lastGrindSetting,
+    distribution: computeWdtDistribution(wdtState),
+    wdtSectors: [...wdtState.sectors],
+    tampPressure: 0.0,
+    tampTilt: 0.0,
+    tiltAngleRad: wdtWeakAngleRad,
+  },
+  bagSession.bag,
+);
 let shot: ShotState = createInitialShotState(prep);
 let pumpHeld = false;
 let shotCompleted = false;
@@ -64,8 +88,6 @@ let grindProgress = 0; // 0 = empty portafilter under grinder, 1 = fully ground
 let deviceTiltX = 0;
 let deviceTiltY = 0;
 let wdtCursor = { x: 0, y: 0, active: false };
-let wdtPrevAngle: number | null = null;
-let wdtOrbitAccum = 0;
 let lastWdtSoundTime = 0;
 let pullAbortController: AbortController | null = null;
 let lastShadowInvalidateMs = 0;
@@ -372,16 +394,25 @@ function setPhase(next: GamePhase) {
       telemetryEl.classList.add('hidden');
       espressoScene.updateScaleDisplay(shot.yieldGrams, shot.elapsedSec, true);
       const grade = gradeShot(shot, prep);
-      renderResultCard(resultOverlay, grade, shot, startNewRound, (inspecting) => {
-        resultInspecting = inspecting;
-        espressoScene.setResultInspectMode(inspecting);
-        if (inspecting) {
-          scanHintEl.textContent = 'DRAG TO ORBIT ESPRESSO GLASS';
-          scanHintEl.classList.remove('hidden');
-        } else {
-          scanHintEl.classList.add('hidden');
-        }
-      });
+      recordShotInBag(bagSession, prep, grade);
+      renderResultCard(
+        resultOverlay,
+        grade,
+        shot,
+        startNewRound,
+        (inspecting) => {
+          resultInspecting = inspecting;
+          espressoScene.setResultInspectMode(inspecting);
+          if (inspecting) {
+            scanHintEl.textContent = 'DRAG TO ORBIT ESPRESSO GLASS';
+            scanHintEl.classList.remove('hidden');
+          } else {
+            scanHintEl.classList.add('hidden');
+          }
+        },
+        bagSession,
+        startNewBag,
+      );
       break;
     }
   }
@@ -389,16 +420,22 @@ function setPhase(next: GamePhase) {
 
 function startNewRound() {
   cupBeanCount = 0;
-  prep = {
-    ...createDefaultPrep(),
-    machineId,
-    doseGrams: 0.0,
-    grindSetting: 4.2,
-    distribution: 0.18,
-    tampPressure: 0.0,
-    tampTilt: 0.0,
-    tiltAngleRad: Math.PI,
-  };
+  wdtState = createWdtState();
+  wdtWeakAngleRad = getWdtWeakSpot(wdtState).angleRad;
+  prep = applyBagToPrep(
+    {
+      ...createDefaultPrep(),
+      machineId,
+      doseGrams: 0.0,
+      grindSetting: bagSession.lastGrindSetting,
+      distribution: computeWdtDistribution(wdtState),
+      wdtSectors: [...wdtState.sectors],
+      tampPressure: 0.0,
+      tampTilt: 0.0,
+      tiltAngleRad: wdtWeakAngleRad,
+    },
+    bagSession.bag,
+  );
   grindProgress = 0;
   shot = createInitialShotState(prep);
   shotCompleted = false;
@@ -412,6 +449,11 @@ function startNewRound() {
   lastTeleFlow = '';
   updateTelemetryUI();
   setPhase('dose');
+}
+
+function startNewBag() {
+  bagSession = createBagSession(createBeanBag(Math.random, bagSession.bag.id));
+  startNewRound();
 }
 
 function triggerScoopToCup() {
@@ -459,11 +501,17 @@ function triggerScoopToCanister() {
 
 function renderDoseUI() {
   const inRange = prep.doseGrams >= 16.0 && prep.doseGrams <= 20.0;
+  const bag = bagSession.bag;
+  const shotNum = bagSession.shots.length + 1;
   controlsLayer.innerHTML = `
     <div class="control-card compact">
+      <div class="bag-strip">
+        <span class="bag-strip-info"><strong>${bag.name}</strong> · ${formatRoastLabel(bag.roast)} · 1:${bag.targetRatio.toFixed(1)}</span>
+        <span class="bag-strip-meta">Shot ${shotNum}/${bag.dialBudget}</span>
+      </div>
       <div class="control-header">
         <span class="control-title">Scoop Canister ↔ Cup</span>
-        <span class="control-readout" id="dose-val">${prep.doseGrams.toFixed(1)}g <small>/ 18.0g</small></span>
+        <span class="control-readout" id="dose-val">${prep.doseGrams.toFixed(1)}g <small>/ ${bag.targetDose.toFixed(1)}g</small></span>
       </div>
       <div class="control-hint">Tap or swipe right to scoop in · swipe left to scoop back</div>
       <div class="btn-row">
@@ -562,19 +610,30 @@ function syncDoseUI() {
 
 function renderGrindUI() {
   const describeGrind = (v: number) => {
-    if (v < 2.2) return 'Turkish / Choke';
-    if (v < 3.1) return 'Fine Espresso';
-    if (v <= 4.0) return 'Sweet Spot';
-    if (v < 5.8) return 'Medium-Coarse';
-    return 'Coarse / Gusher';
+    if (v < 2.0) return 'Extra Fine';
+    if (v < 3.2) return 'Fine';
+    if (v < 4.8) return 'Medium-Fine';
+    if (v < 6.5) return 'Medium';
+    return 'Coarse';
   };
+
+  const bag = bagSession.bag;
+  const lastShot = bagSession.shots[bagSession.shots.length - 1];
+  const dialCue = lastShot
+    ? `Last: ${lastShot.grindSetting.toFixed(1)} → ${lastShot.timeSec.toFixed(1)}s · ${lastShot.ratioText} (${lastShot.score})`
+    : `${bag.notes} · Target 1:${bag.targetRatio.toFixed(1)} in ${bag.targetTimeMin}–${bag.targetTimeMax}s`;
 
   controlsLayer.innerHTML = `
     <div class="control-card compact">
+      <div class="bag-strip">
+        <span class="bag-strip-info"><strong>${bag.name}</strong> · ${formatRoastLabel(bag.roast)}</span>
+        <span class="bag-strip-meta">Shot ${bagSession.shots.length + 1}/${bag.dialBudget}</span>
+      </div>
       <div class="control-header">
         <span class="control-title">Dial Collar &amp; Grind</span>
         <span class="control-readout" id="grind-val">${prep.grindSetting.toFixed(1)} · ${describeGrind(prep.grindSetting)}</span>
       </div>
+      <div class="dial-cue">${dialCue}</div>
       <div class="grind-collar-strip">
         <input id="grind-range" class="grind-range-input" type="range" min="1.0" max="9.0" step="0.1" value="${prep.grindSetting.toFixed(1)}" />
         <div class="grind-endpoints"><span>1.0 Fine</span><span>5.0</span><span>9.0 Coarse</span></div>
@@ -630,9 +689,38 @@ function renderGrindUI() {
   btnGrind.addEventListener('pointercancel', stopGrind);
 }
 
+function buildWdtSectorPaths(): string {
+  const rInner = 11;
+  const rOuter = 44;
+  const step = (Math.PI * 2) / WDT_SECTOR_COUNT;
+  const gap = 0.06;
+  const paths: string[] = [];
+  for (let i = 0; i < WDT_SECTOR_COUNT; i++) {
+    const center = i * step;
+    const a0 = center - step * 0.5 + gap;
+    const a1 = center + step * 0.5 - gap;
+    // Flip Y so math angle PI/2 (12 o'clock) points straight up in SVG
+    const x0o = (Math.cos(a0) * rOuter).toFixed(2);
+    const y0o = (-Math.sin(a0) * rOuter).toFixed(2);
+    const x1o = (Math.cos(a1) * rOuter).toFixed(2);
+    const y1o = (-Math.sin(a1) * rOuter).toFixed(2);
+    const x1i = (Math.cos(a1) * rInner).toFixed(2);
+    const y1i = (-Math.sin(a1) * rInner).toFixed(2);
+    const x0i = (Math.cos(a0) * rInner).toFixed(2);
+    const y0i = (-Math.sin(a0) * rInner).toFixed(2);
+    paths.push(
+      `<path class="wdt-sector" data-sector="${i}" d="M ${x0i} ${y0i} L ${x0o} ${y0o} A ${rOuter} ${rOuter} 0 0 0 ${x1o} ${y1o} L ${x1i} ${y1i} A ${rInner} ${rInner} 0 0 1 ${x0i} ${y0i} Z" />`,
+    );
+  }
+  return paths.join('');
+}
+
 function renderDistributeUI() {
-  wdtOrbitAccum = 0;
-  wdtPrevAngle = null;
+  wdtState = createWdtState();
+  prep.distribution = computeWdtDistribution(wdtState);
+  prep.wdtSectors = [...wdtState.sectors];
+  wdtWeakAngleRad = getWdtWeakSpot(wdtState).angleRad;
+  prep.tiltAngleRad = wdtWeakAngleRad;
 
   controlsLayer.innerHTML = `
     <div class="control-card">
@@ -640,9 +728,12 @@ function renderDistributeUI() {
         <span class="control-title">Distribute (WDT)</span>
         <span class="control-readout" id="wdt-status">Clumpy</span>
       </div>
-      <div class="control-hint">Swipe in smooth circles to break clumps and level the bed</div>
+      <div class="control-hint">Rake every basket zone until all clumps clear</div>
       <div class="wdt-pad" id="wdt-pad">
-        <div class="wdt-ring" id="wdt-ring">SWIRL</div>
+        <svg class="wdt-sectors-svg" viewBox="-50 -50 100 100" aria-hidden="true">
+          ${buildWdtSectorPaths()}
+        </svg>
+        <div class="wdt-ring" id="wdt-ring">RAKE</div>
         <div class="wdt-cursor-dot" id="wdt-dot"></div>
       </div>
       <button id="btn-next-tamp" class="primary-btn" type="button">Ready to Tamp</button>
@@ -652,14 +743,35 @@ function renderDistributeUI() {
   const pad = document.getElementById('wdt-pad') as HTMLDivElement;
   const dot = document.getElementById('wdt-dot') as HTMLDivElement;
   const statusEl = document.getElementById('wdt-status') as HTMLSpanElement;
+  const sectorEls = Array.from(pad.querySelectorAll<SVGPathElement>('.wdt-sector'));
 
-  const updateLabel = () => {
-    if (prep.distribution < 0.42) statusEl.textContent = 'Clumpy';
-    else if (prep.distribution < 0.72) statusEl.textContent = 'Leveling…';
-    else if (prep.distribution < 0.9) statusEl.textContent = 'Even Bed';
-    else statusEl.textContent = 'Silky Level';
+  const syncWdtVisuals = () => {
+    let remaining = 0;
+    for (let i = 0; i < sectorEls.length; i++) {
+      const cov = wdtState.sectors[i] ?? 0;
+      const done = cov >= 0.85;
+      if (!done) remaining++;
+      sectorEls[i].classList.toggle('cleared', done);
+      sectorEls[i].style.fillOpacity = done
+        ? '0.18'
+        : (0.14 + (1 - cov) * 0.56).toFixed(2);
+    }
+
+    if (remaining === 0) {
+      statusEl.textContent = 'Silky Level';
+      statusEl.classList.add('sweet');
+    } else if (remaining <= 2) {
+      statusEl.textContent = `${remaining} Zone${remaining === 1 ? '' : 's'} Left`;
+      statusEl.classList.remove('sweet');
+    } else if (prep.distribution < 0.42) {
+      statusEl.textContent = 'Clumpy';
+      statusEl.classList.remove('sweet');
+    } else {
+      statusEl.textContent = `${remaining} Zones Left`;
+      statusEl.classList.remove('sweet');
+    }
   };
-  updateLabel();
+  syncWdtVisuals();
 
   const onSwipe = (clientX: number, clientY: number) => {
     const rect = pad.getBoundingClientRect();
@@ -679,31 +791,26 @@ function renderDistributeUI() {
     dot.style.left = `${((clampedX + 1) * 0.5) * 100}%`;
     dot.style.top = `${((clampedY + 1) * 0.5) * 100}%`;
 
-    if (mag > 0.14) {
-      const angle = Math.atan2(ny, nx);
-      if (wdtPrevAngle !== null) {
-        let delta = angle - wdtPrevAngle;
-        if (delta > Math.PI) delta -= Math.PI * 2;
-        if (delta < -Math.PI) delta += Math.PI * 2;
-        wdtOrbitAccum += Math.abs(delta);
-        // ~3 full smooth circles brings distribution from 0.18 up to 0.98
-        prep.distribution = Math.min(0.99, 0.18 + (wdtOrbitAccum / (Math.PI * 6.2)) * 0.81);
-        updateLabel();
+    const prevDist = prep.distribution;
+    prep.distribution = applyWdtStroke(wdtState, clampedX, clampedY);
+    prep.wdtSectors = [...wdtState.sectors];
+    wdtWeakAngleRad = getWdtWeakSpot(wdtState).angleRad;
+    prep.tiltAngleRad = wdtWeakAngleRad;
+    syncWdtVisuals();
 
-        const now = performance.now();
-        if (now - lastWdtSoundTime > 95) {
-          lastWdtSoundTime = now;
-          sound.playWdtRustle();
-        }
+    if (prep.distribution > prevDist + 0.002) {
+      const now = performance.now();
+      if (now - lastWdtSoundTime > 95) {
+        lastWdtSoundTime = now;
+        sound.playWdtRustle();
       }
-      wdtPrevAngle = angle;
     }
   };
 
   pad.addEventListener('pointerdown', (e) => {
     sound.unlock();
     wdtCursor.active = true;
-    wdtPrevAngle = null;
+    resetWdtStrokeCursor(wdtState);
     pad.setPointerCapture(e.pointerId);
     onSwipe(e.clientX, e.clientY);
   });
@@ -713,7 +820,7 @@ function renderDistributeUI() {
   });
   const stopWdt = () => {
     wdtCursor.active = false;
-    wdtPrevAngle = null;
+    resetWdtStrokeCursor(wdtState);
     dot.style.opacity = '0';
   };
   pad.addEventListener('pointerup', stopWdt);
@@ -730,6 +837,7 @@ function renderDistributeUI() {
 function renderTampUI() {
   prep.tampPressure = 0;
   prep.tampTilt = 0;
+  prep.tiltAngleRad = wdtWeakAngleRad;
   tampCalibratedClicked = false;
 
   controlsLayer.innerHTML = `
@@ -779,8 +887,10 @@ function renderTampUI() {
     const tx = Math.max(-1, Math.min(1, dx + deviceTiltX));
     const ty = Math.max(-1, Math.min(1, dy + deviceTiltY));
     prep.tampTilt = Math.min(1, Math.hypot(tx, ty));
-    if (prep.tampTilt > 0.05) {
-      prep.tiltAngleRad = Math.atan2(ty, tx);
+    if (prep.tampTilt >= 0.15) {
+      prep.tiltAngleRad = Math.atan2(-ty, tx);
+    } else {
+      prep.tiltAngleRad = wdtWeakAngleRad;
     }
   });
 
@@ -805,16 +915,19 @@ let lastTeleWeight = '';
 let lastTeleFlow = '';
 
 function renderPullUI() {
+  const bag = bagSession.bag;
+  const targetRatio = prep.targetRatio ?? bag.targetRatio;
+  const targetYield = prep.doseGrams * targetRatio;
   controlsLayer.innerHTML = `
     <div class="control-card compact pull-dock">
       <div class="control-header">
         <span class="control-title">Pull Shot</span>
         <div class="pull-header-right">
           <button id="btn-macro" class="macro-pill" type="button" aria-label="Zoom under portafilter">MACRO</button>
-          <span class="control-readout">Target ${(prep.doseGrams * 2).toFixed(0)}g</span>
+          <span class="control-readout">Target ${targetYield.toFixed(0)}g</span>
         </div>
       </div>
-      <div class="pull-macro-hint">Hold to pull · slide up for under-basket macro</div>
+      <div class="pull-macro-hint">${bag.name} · 1:${targetRatio.toFixed(1)} (${bag.targetTimeMin}–${bag.targetTimeMax}s) · slide up for macro</div>
       <button id="btn-pull" class="primary-btn" type="button">Hold to Pull</button>
     </div>
   `;
@@ -950,7 +1063,7 @@ function updateTampFrame(dt: number) {
   if (val) val.textContent = `${Math.round(prep.tampPressure * 20)} kg`;
   if (bubble) {
     const bx = Math.cos(prep.tiltAngleRad) * prep.tampTilt * 16;
-    const by = Math.sin(prep.tiltAngleRad) * prep.tampTilt * 16;
+    const by = -Math.sin(prep.tiltAngleRad) * prep.tampTilt * 16;
     bubble.style.transform = `translate(${bx.toFixed(1)}px, ${by.toFixed(1)}px)`;
     bubble.style.background = prep.tampTilt < 0.25 ? '#7dc486' : prep.tampTilt < 0.5 ? '#f0b873' : '#e06a50';
   }

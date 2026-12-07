@@ -700,17 +700,162 @@ body.perf-balanced .pill-btn {
 }
 
 .wdt-ring {
-  width: 72px;
-  height: 72px;
+  position: relative;
+  z-index: 2;
+  width: 44px;
+  height: 44px;
   border-radius: 50%;
-  border: 1.5px solid rgba(240, 184, 115, 0.32);
+  border: 1px solid rgba(240, 184, 115, 0.32);
+  background: rgba(16, 12, 9, 0.55);
   display: flex;
   align-items: center;
   justify-content: center;
-  font-size: 11px;
+  font-size: 9px;
   letter-spacing: 0.1em;
   text-transform: uppercase;
   color: var(--accent-bright);
+  pointer-events: none;
+}
+
+.wdt-sectors-svg {
+  position: absolute;
+  width: 96px;
+  height: 96px;
+  z-index: 1;
+  pointer-events: none;
+}
+
+.wdt-sector {
+  fill: #d89b56;
+  stroke: rgba(255, 232, 204, 0.22);
+  stroke-width: 0.9;
+  transition: fill 0.18s ease, fill-opacity 0.12s ease;
+}
+
+.wdt-sector.cleared {
+  fill: #7dc486;
+  stroke: rgba(125, 196, 134, 0.38);
+}
+
+/* Bag & Dial-in strip */
+.bag-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 6px;
+  margin-bottom: 6px;
+  border-bottom: 1px solid rgba(255, 232, 204, 0.1);
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.bag-strip-info strong {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.bag-strip-meta {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  color: var(--accent-bright);
+  white-space: nowrap;
+}
+
+.dial-cue {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: rgba(247, 239, 230, 0.76);
+  margin: -4px 0 4px;
+}
+
+.bag-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 8px;
+  margin-bottom: 8px;
+  border-bottom: 1px solid rgba(255, 232, 204, 0.1);
+}
+
+.bag-banner-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.bag-name {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.bag-roast {
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  padding: 2px 6px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 232, 204, 0.18);
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.bag-roast.roast-light {
+  color: #f3c882;
+  border-color: rgba(243, 200, 130, 0.35);
+}
+
+.bag-roast.roast-dark {
+  color: #c89f7c;
+  border-color: rgba(200, 159, 124, 0.35);
+}
+
+.bag-status {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.bag-status.dialed {
+  color: var(--good);
+}
+
+.dial-log {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin: 8px 0;
+}
+
+.dial-chip {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: rgba(247, 239, 230, 0.78);
+  background: rgba(255, 232, 204, 0.06);
+  border: 1px solid rgba(255, 232, 204, 0.12);
+  border-radius: 8px;
+  padding: 3px 6px;
+}
+
+.dial-chip b {
+  color: var(--accent-bright);
+}
+
+.dial-chip.god {
+  border-color: rgba(125, 196, 134, 0.45);
+  background: rgba(125, 196, 134, 0.12);
+  color: #bceec4;
 }
 
 .wdt-cursor-dot {
